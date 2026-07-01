@@ -72,8 +72,13 @@
                     let factor = 2.0 * (1.0 - progress)
                     let delta = perStepDelta * factor
 
+                    // Clamp like `handleScrollTo`: an unclamped offset wedges
+                    // the view in a rubber-banded state no real scroll reaches.
+                    let documentHeight = scrollView.documentView?.frame.height ?? 0
+                    let visibleHeight = scrollView.contentView.bounds.height
+                    let maxY = max(0, documentHeight - visibleHeight)
                     let currentY = scrollView.contentView.bounds.origin.y
-                    let newY = currentY + delta
+                    let newY = min(max(0, currentY + delta), maxY)
                     scrollView.contentView.scroll(to: NSPoint(x: 0, y: newY))
                     scrollView.reflectScrolledClipView(scrollView.contentView)
 
