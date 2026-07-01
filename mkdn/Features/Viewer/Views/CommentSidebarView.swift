@@ -617,20 +617,32 @@
         var contentHeight: CGFloat = 0
         var viewportHeight: CGFloat = 0
 
-        @ObservationIgnored private var monitor: Any?
+        @ObservationIgnored private nonisolated(unsafe) var monitor: Any?
 
         var maxOffset: CGFloat { max(0, contentHeight - viewportHeight) }
 
         func clamp() { offset = min(max(0, offset), maxOffset) }
 
+        deinit {
+            // `onDisappear` normally tears the monitor down, but a window-level
+            // teardown can skip it; a monitor that outlives the model would
+            // keep consuming wheel events app-wide.
+            if let monitor { NSEvent.removeMonitor(monitor) }
+        }
+
         func startMonitoring() {
             guard monitor == nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                 // Wheel events are delivered on the main thread/run loop.
-                MainActor.assumeIsolated {
-                    self?.applyWheel(event.scrollingDeltaY, precise: event.hasPreciseScrollingDeltas)
+                guard let self else { return event }
+                let consumed = MainActor.assumeIsolated {
+                    // A stale monitor (rail emptied or hidden without a hover
+                    // exit) must pass events through, not eat them.
+                    guard self.maxOffset > 0 else { return false }
+                    self.applyWheel(event.scrollingDeltaY, precise: event.hasPreciseScrollingDeltas)
+                    return true
                 }
-                return nil
+                return consumed ? nil : event
             }
         }
 
