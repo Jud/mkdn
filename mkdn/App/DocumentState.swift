@@ -116,7 +116,12 @@
             loadGeneration &+= 1
             let content = try String(contentsOf: url, encoding: .utf8)
             if currentFileURL == url, markdownContent == content {
-                // Same file, unchanged content — skip to avoid overlay flash
+                // Same file, unchanged content — skip the re-render to avoid an
+                // overlay flash, but still consume the change signal: without
+                // this the watcher's outdated flag stays set, the orb wedges
+                // on, and later genuine changes never re-trigger a reload
+                // (the orb only reacts to the flag's false→true transition).
+                fileWatcher.acknowledge()
                 return
             }
             currentFileURL = url

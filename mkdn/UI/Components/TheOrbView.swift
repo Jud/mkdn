@@ -159,6 +159,10 @@
             autoReloadTask = Task {
                 try? await Task.sleep(for: .seconds(5))
                 guard !Task.isCancelled else { return }
+                // Re-check at fire time: edits typed during the countdown are
+                // not covered by the guard above, and reloading over them
+                // would silently destroy the user's changes.
+                guard !documentState.hasUnsavedChanges else { return }
                 try? documentState.reloadFile()
             }
         }

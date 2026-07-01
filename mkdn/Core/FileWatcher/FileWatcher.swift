@@ -24,6 +24,11 @@
         /// The URL currently being watched.
         private(set) var watchedURL: URL?
 
+        /// Monotonic save token: each `pauseForSave` bumps it, and a resume task
+        /// only clears the pause if no newer save started in the meantime —
+        /// overlapping saves must not shorten each other's drain windows.
+        @ObservationIgnored private var saveGeneration = 0
+
         @ObservationIgnored private nonisolated(unsafe) var eventStream: FSEventStreamRef?
         @ObservationIgnored private nonisolated(unsafe) var watchTask: Task<Void, Never>?
         @ObservationIgnored private nonisolated(unsafe) var streamContinuation: AsyncStream<Void>.Continuation?
@@ -162,17 +167,23 @@
         /// Call before writing to disk so the resulting FSEvents event does not
         /// produce a false outdated signal.
         func pauseForSave() {
+            saveGeneration &+= 1
             isSavePaused = true
         }
 
         /// Re-enable file-change detection after an app-initiated save.
         ///
-        /// Waits approximately 200ms before clearing the pause flag to allow
-        /// any in-flight file-change events to drain.
+        /// The save's own FSEvents callback can arrive up to the stream latency
+        /// (300ms) after the write — plus queue and actor hops — so the drain
+        /// must outlast that or the app flags its own save as an external
+        /// change. A resume whose save was superseded by a newer one leaves the
+        /// pause to the newest save's resume task.
         func resumeAfterSave() {
+            let generation = saveGeneration
             Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(200))
-                self?.isSavePaused = false
+                try? await Task.sleep(for: .milliseconds(600))
+                guard let self, self.saveGeneration == generation else { return }
+                self.isSavePaused = false
             }
         }
 
