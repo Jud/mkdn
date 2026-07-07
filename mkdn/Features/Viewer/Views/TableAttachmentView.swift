@@ -31,6 +31,7 @@
         @State var isShiftDrag = false
         // swiftlint:enable private_swiftui_state
         @State private var isCursorPushed = false
+        @State private var scrollForwarder = TableScrollForwarder()
 
         /// Live container width so the table re-sizes on window/sidebar width
         /// changes (mirrors image/Mermaid); the captured width is the fallback.
@@ -115,6 +116,7 @@
                     }
                 }
                 .onDisappear {
+                    scrollForwarder.stopMonitoring()
                     containerState.tableSelectionDrivers[blockIndex] = nil
                     // A disappearing table releases the document selection —
                     // Cmd+C must never serialize through a dead table.
@@ -184,6 +186,16 @@
                         grid
                     }
                     .frame(width: effectiveWidth, alignment: .leading)
+                    // The inner horizontal scroll view would otherwise swallow
+                    // vertical scroll started over the table. Arbitrate the axis
+                    // ourselves while the cursor is here (see TableScrollForwarder).
+                    .onHover { hovering in
+                        if hovering {
+                            scrollForwarder.startMonitoring()
+                        } else {
+                            scrollForwarder.stopMonitoring()
+                        }
+                    }
                 } else {
                     grid
                 }
