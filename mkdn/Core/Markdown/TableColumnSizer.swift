@@ -203,7 +203,13 @@ enum TableColumnSizer {
             if !traits.isEmpty {
                 font = PlatformTypeConverter.convertFont(font, toHaveTrait: traits)
             }
-            result.append(NSAttributedString(string: runText, attributes: [.font: font]))
+            var attributes: [NSAttributedString.Key: Any] = [.font: font]
+            // Carry the link through to the mirror layout so a click can
+            // hit-test it (the rendered `Text` gets its own `.link` run).
+            if let link = run.link {
+                attributes[.link] = link
+            }
+            result.append(NSAttributedString(string: runText, attributes: attributes))
         }
         return result
     }

@@ -63,6 +63,17 @@
                     return false
                 }
 
+                return openMarkdownLink(url)
+            }
+
+            /// Navigate a clicked link with the document's policy: footnotes
+            /// scroll within the document, a local `.md` opens in place
+            /// (Cmd-click opens a new window), and external or other-file URLs
+            /// hand off to the system. Shared by the document text view's
+            /// `clickedOnLink` delegate and by table overlays, which route
+            /// clicks here through `OverlayContainerState.openTableLink`.
+            @discardableResult
+            func openMarkdownLink(_ url: URL) -> Bool {
                 // Footnote navigation: mkdn-footnote:def-N or mkdn-footnote:ref-N
                 if url.scheme == "mkdn-footnote" {
                     handleFootnoteLink(url)

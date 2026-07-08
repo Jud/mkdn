@@ -23,6 +23,11 @@
         /// through the text view (the usual first responder).
         var tableSelectionPlainText: (() -> String?)?
 
+        /// Opens a link clicked inside a table overlay using the document text
+        /// view's navigation policy (in-app `.md`, Cmd-click new window,
+        /// external → browser). Set by the text view coordinator.
+        var openTableLink: ((URL) -> Bool)?
+
         /// Test-harness bridge: synthetic events can't drive SwiftUI
         /// gestures, so each table registers an imperative driver
         /// (from/to in table-local top-left coords, click count → handled?)

@@ -134,6 +134,29 @@
             return min(composed.location + composed.length, textLength)
         }
 
+        /// The link URL at a text-local point, or `nil` if the point isn't on
+        /// a linked glyph. Unlike `characterOffset(at:)`, which clamps to the
+        /// nearest caret for selection, this rejects points past the glyphs
+        /// (cell padding, empty line area) so a click near — but not on — a
+        /// link doesn't navigate.
+        func linkURL(at point: CGPoint) -> URL? {
+            guard textLength > 0 else { return nil }
+            var fraction: CGFloat = 0
+            let glyphIndex = layoutManager.glyphIndex(
+                for: point, in: container, fractionOfDistanceThroughGlyph: &fraction
+            )
+            // `glyphIndex(for:)` clamps to the nearest glyph; confirm the point
+            // actually lands inside that glyph's line fragment before counting
+            // it as a hit.
+            let lineRect = layoutManager.lineFragmentUsedRect(
+                forGlyphAt: glyphIndex, effectiveRange: nil
+            )
+            guard lineRect.contains(point) else { return nil }
+            let charIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
+            guard charIndex < textLength else { return nil }
+            return storage.attribute(.link, at: charIndex, effectiveRange: nil) as? URL
+        }
+
         /// Selection rects for a UTF-16 range, in text-local coordinates —
         /// one rect per line fragment, exactly how browsers paint selection.
         func selectionRects(for range: NSRange) -> [CGRect] {
