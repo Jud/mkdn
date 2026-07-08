@@ -70,6 +70,13 @@
             let coordinator = context.coordinator
             coordinator.textView = textView
             coordinator.documentState = documentState
+            // Table overlays live outside the text view; route a link clicked
+            // in a table cell through the same navigation policy as a document
+            // link (relative paths resolve against the current file at click
+            // time via the coordinator's live documentState).
+            coordinator.overlayCoordinator.containerState.openTableLink = { [weak coordinator] url in
+                coordinator?.openMarkdownLink(url) ?? false
+            }
             coordinator.animator.textView = textView
             textView.delegate = coordinator
             coordinator.overlayCoordinator.onLayoutInvalidation = { [weak coordinator] in

@@ -39,12 +39,28 @@
                         )
                     }
                 }
-                .onEnded { _ in
+                .onEnded { value in
+                    // A no-drag single click that lands on a link navigates
+                    // instead of selecting — the table's equivalent of the
+                    // document text view's link click. A drag (selection), a
+                    // Shift-click (extend), or a double/triple click (word/cell
+                    // grab) is never a navigation.
+                    let event = NSApp.currentEvent
+                    let moved = hypot(value.translation.width, value.translation.height)
+                    let clickedLink: URL? = moved <= 3
+                        && (event?.clickCount ?? 1) == 1
+                        && event?.modifierFlags.contains(.shift) != true
+                        ? tableLink(at: value.location)
+                        : nil
+
                     isDragInFlight = false
                     isShiftDrag = false
                     selectionState.endDrag()
                     if selectionState.range == nil {
                         releaseSelectionOwnership()
+                    }
+                    if let clickedLink {
+                        _ = containerState.openTableLink?(clickedLink)
                     }
                 }
         }
@@ -140,6 +156,23 @@
                 y: location.y - frame.minY - TableColumnSizer.verticalCellPadding
             )
             return TableTextPoint(cell: cell, offset: layout.characterOffset(at: local))
+        }
+
+        /// The link URL under a table-space point, if the point lands on a
+        /// linked glyph in a cell. Strict cell containment — not the drag
+        /// hit-test's nearest-cell clamp — so a click in the chrome between
+        /// cells is on no link.
+        private func tableLink(at location: CGPoint) -> URL? {
+            guard let (cell, frame) = layoutStore.cellFrames.first(
+                where: { $0.value.contains(location) }
+            )
+            else { return nil }
+            let layout = cellLayout(cell)
+            let local = CGPoint(
+                x: location.x - frame.minX - textOriginX(layout: layout, cell: cell),
+                y: location.y - frame.minY - TableColumnSizer.verticalCellPadding
+            )
+            return layout.linkURL(at: local)
         }
 
         private func cellContentString(_ cell: CellPosition) -> AttributedString {

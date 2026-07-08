@@ -70,4 +70,46 @@ struct TableTextLayoutTests {
         let header = makeLayout("WideHeaderText", isHeader: true)
         #expect(header.usedWidth > regular.usedWidth)
     }
+
+    private func makeLinkedLayout(
+        _ text: String, linking substring: String, to url: URL, wrapWidth: CGFloat = 400
+    ) -> TableCellTextLayout {
+        var attr = AttributedString(text)
+        if let range = attr.range(of: substring) {
+            attr[range].link = url
+        }
+        return TableCellTextLayout(
+            text: attr, isHeader: false, wrapWidth: wrapWidth, scaleFactor: 1.0
+        )
+    }
+
+    @Test("linkURL hits a linked run and misses plain text in the same cell")
+    func linkURLHitsLinkedRun() throws {
+        let url = try #require(URL(string: "https://example.com"))
+        let layout = makeLinkedLayout("go home", linking: "home", to: url)
+        let font = PlatformTypeConverter.bodyFont()
+        let prefixWidth = NSAttributedString(
+            string: "go ", attributes: [.font: font]
+        ).size().width
+        let lineMid = PlatformTypeConverter.lineHeight(of: font) / 2
+
+        // Just past "go " lands on the linked "home".
+        #expect(layout.linkURL(at: CGPoint(x: prefixWidth + 1, y: lineMid)) == url)
+        // The unlinked "go" prefix has no link.
+        #expect(layout.linkURL(at: CGPoint(x: 1, y: lineMid)) == nil)
+    }
+
+    @Test("linkURL rejects points past the glyphs (cell padding)")
+    func linkURLRejectsPadding() throws {
+        let url = try #require(URL(string: "https://example.com"))
+        // Whole cell linked, so only the point-vs-glyph guard can reject.
+        let layout = makeLinkedLayout("here", linking: "here", to: url)
+        let lineMid = PlatformTypeConverter.lineHeight(of: PlatformTypeConverter.bodyFont()) / 2
+        // A hit on the text still resolves.
+        #expect(layout.linkURL(at: CGPoint(x: 1, y: lineMid)) == url)
+        // Far to the right (trailing padding) and below the line are misses,
+        // even though the nearest glyph is linked.
+        #expect(layout.linkURL(at: CGPoint(x: 5_000, y: lineMid)) == nil)
+        #expect(layout.linkURL(at: CGPoint(x: 1, y: 5_000)) == nil)
+    }
 }
