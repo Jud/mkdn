@@ -54,8 +54,22 @@
 
         // MARK: - View Mode
 
-        /// Current display mode: preview-only or side-by-side editing.
+        /// Current display mode: preview, editing, or an Autobahn board projection.
         public var viewMode: ViewMode = .previewOnly
+
+        // MARK: - Autobahn Projection
+
+        /// Config resolved beside the current backlog.
+        public private(set) var autobahnConfiguration = AutobahnConfiguration.defaults
+
+        /// Whether the current file parses as the configured Autobahn backlog.
+        public private(set) var isAutobahnBoardAvailable = false
+
+        /// Whether the configured local server answered for this exact backlog.
+        public private(set) var isAutobahnServerRunning = false
+
+        @ObservationIgnored private var autobahnProbeTask: Task<Void, Never>?
+        @ObservationIgnored private var autoBoardSelectionPending = false
 
         // MARK: - Mode Overlay State
 
@@ -85,9 +99,9 @@
         /// Whether the document minimap replaces the slim marker track in the gutter.
         public var isMinimapVisible = false
 
-        /// Whether the minimap toggle is meaningful: a markdown document is loaded.
+        /// Whether the minimap toggle is meaningful for the rendered Markdown surface.
         public var canShowMinimap: Bool {
-            currentFileURL != nil && fileKind == .markdown
+            currentFileURL != nil && fileKind == .markdown && viewMode != .board
         }
 
         /// Current sidebar width in points.
@@ -124,10 +138,18 @@
                 fileWatcher.acknowledge()
                 return
             }
+            let isNewDocument = currentFileURL != url
+            autobahnProbeTask?.cancel()
             currentFileURL = url
             fileKind = url.fileKind ?? .plainText
             markdownContent = content
             lastSavedContent = content
+            updateAutobahnProjection(
+                for: url,
+                content: content,
+                autoSelectWhenRunning: isNewDocument,
+                probeServer: true
+            )
             fileWatcher.watch(url: url)
             NSDocumentController.shared.noteNewRecentDocumentURL(url)
         }
@@ -139,6 +161,12 @@
             defer { fileWatcher.resumeAfterSave() }
             try markdownContent.write(to: url, atomically: true, encoding: .utf8)
             lastSavedContent = markdownContent
+            updateAutobahnProjection(
+                for: url,
+                content: markdownContent,
+                autoSelectWhenRunning: false,
+                probeServer: false
+            )
         }
 
         // MARK: - Comments
@@ -273,6 +301,12 @@
                 try markdownContent.write(to: url, atomically: true, encoding: .utf8)
                 currentFileURL = url
                 lastSavedContent = markdownContent
+                updateAutobahnProjection(
+                    for: url,
+                    content: markdownContent,
+                    autoSelectWhenRunning: true,
+                    probeServer: true
+                )
                 fileWatcher.watch(url: url)
                 NSDocumentController.shared.noteNewRecentDocumentURL(url)
             } catch {
@@ -282,8 +316,93 @@
 
         /// Switch view mode and trigger the ephemeral overlay.
         public func switchMode(to mode: ViewMode) {
+            guard mode != .board || isAutobahnBoardAvailable else { return }
+            autoBoardSelectionPending = false
             viewMode = mode
-            modeOverlayLabel = mode == .previewOnly ? "Preview" : "Edit"
+            switch mode {
+            case .previewOnly:
+                modeOverlayLabel = "Preview"
+            case .sideBySide:
+                modeOverlayLabel = "Edit"
+            case .board:
+                modeOverlayLabel = "Board"
+            }
+        }
+
+        /// Replace one card's exact Markdown block and persist it atomically.
+        public func updateAutobahnCard(
+            id: String,
+            rawMarkdown: String,
+            expectedRawMarkdown: String? = nil,
+            allowOverwriteIfChanged: Bool = false
+        ) throws {
+            try applyAutobahnEdit { board in
+                if !allowOverwriteIfChanged,
+                   let expectedRawMarkdown,
+                   board.rawMarkdown(forCardID: id) != expectedRawMarkdown
+                {
+                    throw AutobahnBoardError.cardChangedExternally
+                }
+                return try (board.replacingCard(id: id, with: rawMarkdown), ())
+            }
+        }
+
+        /// Reload one card from the latest on-disk backlog and reconcile the board view.
+        public func reloadAutobahnCardMarkdown(id: String) throws -> String {
+            guard let url = currentFileURL else { throw AutobahnBoardError.invalidBoard }
+            guard !hasUnsavedChanges else { throw AutobahnBoardError.unsavedChanges }
+            let configuration = AutobahnConfiguration.load(forBacklogURL: url)
+            let onDisk = try String(contentsOf: url, encoding: .utf8)
+            let board = AutobahnBoardDocument(source: onDisk, configuration: configuration)
+            guard board.isValid,
+                  let raw = board.rawMarkdown(forCardID: id)
+            else {
+                throw AutobahnBoardError.cardNotFound(id)
+            }
+
+            markdownContent = onDisk
+            lastSavedContent = onDisk
+            fileWatcher.acknowledge()
+            updateAutobahnProjection(
+                for: url,
+                content: onDisk,
+                autoSelectWhenRunning: false,
+                probeServer: false
+            )
+            return raw
+        }
+
+        /// Move one whole card block to a lane or before another card.
+        public func moveAutobahnCard(
+            id: String,
+            toLane lane: String,
+            beforeCardID: String? = nil
+        ) throws {
+            try applyAutobahnEdit { board in
+                try (board.movingCard(id: id, toLane: lane, beforeCardID: beforeCardID), ())
+            }
+        }
+
+        /// Append a new template card and return its minted identifier.
+        @discardableResult
+        public func addAutobahnCard(toLane lane: String? = nil) throws -> String {
+            try applyAutobahnEdit { board in
+                let targetLane = lane
+                    ?? board.configuration.lanes.dropFirst().first
+                    ?? board.configuration.lanes.first
+                    ?? ""
+                let creation = try board.addingCard(toLane: targetLane)
+                return (creation.source, creation.id)
+            }
+        }
+
+        /// Persist a new-card draft after its focused edit is complete.
+        @discardableResult
+        public func addAutobahnCard(rawMarkdown: String, toLane lane: String) throws -> String {
+            try applyAutobahnEdit { board in
+                let creation = try board.addingCard(rawMarkdown: rawMarkdown, toLane: lane)
+                return (creation.source, creation.id)
+            }
         }
 
         /// Toggle sidebar visibility.
@@ -299,6 +418,80 @@
         /// Toggle the document minimap (it swaps in for the marker track).
         public func toggleMinimap() {
             isMinimapVisible.toggle()
+        }
+
+        private func updateAutobahnProjection(
+            for url: URL,
+            content: String,
+            autoSelectWhenRunning: Bool,
+            probeServer: Bool
+        ) {
+            let configuration = AutobahnConfiguration.load(forBacklogURL: url)
+            let board = AutobahnBoardDocument(source: content, configuration: configuration)
+            let available = fileKind == .markdown
+                && configuration.matchesBacklogFile(url)
+                && board.isValid
+
+            autobahnConfiguration = configuration
+            isAutobahnBoardAvailable = available
+            autoBoardSelectionPending = autoSelectWhenRunning && available
+
+            if !available {
+                isAutobahnServerRunning = false
+                if viewMode == .board { viewMode = .previewOnly }
+                return
+            }
+            guard probeServer else { return }
+
+            isAutobahnServerRunning = false
+            let generation = loadGeneration
+            autobahnProbeTask = Task { [weak self] in
+                let running = await AutobahnServerDetector.isRunning(
+                    configuration: configuration,
+                    backlogURL: url
+                )
+                guard !Task.isCancelled,
+                      let self,
+                      loadGeneration == generation,
+                      currentFileURL == url
+                else {
+                    return
+                }
+                isAutobahnServerRunning = running
+                if running, autoBoardSelectionPending {
+                    autoBoardSelectionPending = false
+                    viewMode = .board
+                }
+            }
+        }
+
+        private func applyAutobahnEdit<Value>(
+            _ edit: (AutobahnBoardDocument) throws -> (String, Value)
+        ) throws -> Value {
+            guard let url = currentFileURL else { throw AutobahnBoardError.invalidBoard }
+            guard !hasUnsavedChanges else { throw AutobahnBoardError.unsavedChanges }
+
+            let configuration = AutobahnConfiguration.load(forBacklogURL: url)
+            guard configuration.matchesBacklogFile(url) else {
+                throw AutobahnBoardError.invalidBoard
+            }
+            let onDisk = try String(contentsOf: url, encoding: .utf8)
+            let board = AutobahnBoardDocument(source: onDisk, configuration: configuration)
+            guard board.isValid else { throw AutobahnBoardError.invalidBoard }
+            let (updated, value) = try edit(board)
+
+            fileWatcher.pauseForSave()
+            defer { fileWatcher.resumeAfterSave() }
+            try updated.write(to: url, atomically: true, encoding: .utf8)
+            markdownContent = updated
+            lastSavedContent = updated
+            updateAutobahnProjection(
+                for: url,
+                content: updated,
+                autoSelectWhenRunning: false,
+                probeServer: false
+            )
+            return value
         }
     }
 #endif

@@ -24,6 +24,16 @@ struct ControlsTests {
         #expect(state.modeOverlayLabel == "Edit")
     }
 
+    @Test("switchMode to board requires an Autobahn backlog")
+    @MainActor func switchModeBoardIsGated() {
+        let state = DocumentState()
+
+        state.switchMode(to: .board)
+
+        #expect(state.viewMode == .previewOnly)
+        #expect(state.modeOverlayLabel == nil)
+    }
+
     // MARK: - isFileOutdated
 
     @Test("isFileOutdated delegates to FileWatcher state")

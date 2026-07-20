@@ -31,7 +31,7 @@
         case loadFile(path: String)
 
         /// Switch the view mode.
-        /// Values: `"previewOnly"`, `"sideBySide"`.
+        /// Values: `"previewOnly"`, `"sideBySide"`, `"board"`.
         case switchMode(mode: String)
 
         /// Cycle to the next theme mode (Auto -> Dark -> Light -> Auto).
