@@ -7,6 +7,8 @@ set -euo pipefail
 PASS_COUNT=0
 FAIL_COUNT=0
 TOTAL=7
+INSTALLED_APP="/Applications/mkdn.app"
+APP_PROCESS_PATTERN="^${INSTALLED_APP}/Contents/MacOS/mkdn($| )"
 
 pass() {
     echo "PASS: $1"
@@ -52,17 +54,24 @@ else
 fi
 
 echo ""
-echo "--- Step 5/7: open -a mkdn ---"
-if open -a mkdn 2>&1; then
-    sleep 3
-    if pgrep -x mkdn > /dev/null 2>&1; then
-        pass "open -a mkdn (process running)"
-        pkill -x mkdn 2>/dev/null || true
+echo "--- Step 5/7: open installed mkdn app ---"
+if open -na "${INSTALLED_APP}" 2>&1; then
+    APP_LAUNCHED=false
+    for _ in {1..20}; do
+        if pgrep -f "${APP_PROCESS_PATTERN}" > /dev/null 2>&1; then
+            APP_LAUNCHED=true
+            break
+        fi
+        sleep 0.5
+    done
+    if [ "${APP_LAUNCHED}" = true ]; then
+        pass "open installed mkdn app (process running)"
+        pkill -f "${APP_PROCESS_PATTERN}" 2>/dev/null || true
     else
-        fail "open -a mkdn -- process not found after launch"
+        fail "open installed mkdn app -- process not found after launch"
     fi
 else
-    fail "open -a mkdn -- failed to launch"
+    fail "open installed mkdn app -- failed to launch"
 fi
 
 echo ""
