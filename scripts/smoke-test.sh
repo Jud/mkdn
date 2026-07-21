@@ -6,9 +6,11 @@ set -euo pipefail
 
 PASS_COUNT=0
 FAIL_COUNT=0
-TOTAL=7
+TOTAL=9
 INSTALLED_APP="/Applications/mkdn.app"
 APP_PROCESS_PATTERN="^${INSTALLED_APP}/Contents/MacOS/mkdn($| )"
+EXPECTED_VERSION="${EXPECTED_VERSION:-$(git describe --tags --abbrev=0)}"
+EXPECTED_VERSION="${EXPECTED_VERSION#v}"
 
 pass() {
     echo "PASS: $1"
@@ -20,7 +22,7 @@ fail() {
     FAIL_COUNT=$((FAIL_COUNT + 1))
 }
 
-echo "--- Step 1/7: brew tap jud/mkdn ---"
+echo "--- Step 1/9: brew tap jud/mkdn ---"
 if brew tap jud/mkdn 2>&1; then
     pass "brew tap jud/mkdn"
 else
@@ -28,7 +30,15 @@ else
 fi
 
 echo ""
-echo "--- Step 2/7: brew install --cask mkdn ---"
+echo "--- Step 2/9: refresh Homebrew metadata ---"
+if brew update --force --quiet 2>&1; then
+    pass "refresh Homebrew metadata"
+else
+    fail "refresh Homebrew metadata"
+fi
+
+echo ""
+echo "--- Step 3/9: brew install --cask mkdn ---"
 if brew install --cask mkdn 2>&1; then
     pass "brew install --cask mkdn"
 else
@@ -36,7 +46,20 @@ else
 fi
 
 echo ""
-echo "--- Step 3/7: which mkdn ---"
+echo "--- Step 4/9: mkdn --version ---"
+if VERSION_OUTPUT=$(mkdn --version 2>&1); then
+    echo "  Output: ${VERSION_OUTPUT}"
+    if [ "${VERSION_OUTPUT}" = "${EXPECTED_VERSION}" ]; then
+        pass "mkdn --version is ${EXPECTED_VERSION}"
+    else
+        fail "mkdn --version is ${VERSION_OUTPUT}; expected ${EXPECTED_VERSION}"
+    fi
+else
+    fail "mkdn --version -- command failed"
+fi
+
+echo ""
+echo "--- Step 5/9: which mkdn ---"
 if MKDN_PATH=$(which mkdn 2>&1); then
     echo "  Found at: ${MKDN_PATH}"
     pass "which mkdn"
@@ -45,7 +68,7 @@ else
 fi
 
 echo ""
-echo "--- Step 4/7: mkdn --help ---"
+echo "--- Step 6/9: mkdn --help ---"
 if HELP_OUTPUT=$(mkdn --help 2>&1); then
     echo "  Output: $(echo "${HELP_OUTPUT}" | head -1)"
     pass "mkdn --help"
@@ -54,7 +77,7 @@ else
 fi
 
 echo ""
-echo "--- Step 5/7: open installed mkdn app ---"
+echo "--- Step 7/9: open installed mkdn app ---"
 if open -na "${INSTALLED_APP}" 2>&1; then
     APP_LAUNCHED=false
     for _ in {1..20}; do
@@ -75,7 +98,7 @@ else
 fi
 
 echo ""
-echo "--- Step 6/7: brew uninstall --cask mkdn ---"
+echo "--- Step 8/9: brew uninstall --cask mkdn ---"
 if brew uninstall --cask mkdn 2>&1; then
     pass "brew uninstall --cask mkdn"
 else
@@ -83,7 +106,7 @@ else
 fi
 
 echo ""
-echo "--- Step 7/7: verify mkdn removed from PATH ---"
+echo "--- Step 9/9: verify mkdn removed from PATH ---"
 if which mkdn > /dev/null 2>&1; then
     fail "mkdn still found on PATH after uninstall"
 else
