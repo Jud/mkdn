@@ -35,6 +35,12 @@
             fileWatcher.isOutdated
         }
 
+        /// Changes for every file-system event so a later event can retry a
+        /// refresh even when an earlier event already marked the file outdated.
+        var fileChangeGeneration: UInt64 {
+            fileWatcher.changeGeneration
+        }
+
         /// Owned file watcher instance; started on load, paused around saves.
         let fileWatcher = FileWatcher()
 
@@ -291,14 +297,22 @@
         /// overwriting unsaved document edits. Focused card drafts live outside
         /// `markdownContent`, so they remain intact and retain conflict checking.
         @discardableResult
-        public func reloadAutobahnBoardFromDiskIfSafe() throws -> Bool {
+        public func reloadAutobahnBoardFromDiskIfSafe() -> Bool {
             guard viewMode == .board,
                   currentFileURL != nil,
                   !hasUnsavedChanges
             else { return false }
 
             let previousContent = markdownContent
-            try reloadFile()
+            do {
+                try reloadFile()
+            } catch {
+                // A file-system event can arrive during an atomic replacement,
+                // after the old path disappears but before the new one lands.
+                // Keep the board's loaded snapshot and let the next event retry.
+                fileWatcher.acknowledge()
+                return false
+            }
             return markdownContent != previousContent
         }
 
