@@ -40,6 +40,9 @@
                             case .sideBySide:
                                 SplitEditorView()
                                     .transition(.move(edge: .leading).combined(with: .opacity))
+                            case .board:
+                                AutobahnBoardView()
+                                    .transition(.opacity)
                             }
                         }
                     }

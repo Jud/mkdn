@@ -6,5 +6,8 @@
 
         /// Side-by-side editor and preview.
         case sideBySide = "Edit + Preview"
+
+        /// Quiet lane projection of a compatible Autobahn backlog.
+        case board = "Board"
     }
 #endif

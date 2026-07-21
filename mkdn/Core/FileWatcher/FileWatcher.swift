@@ -120,8 +120,8 @@
             watchTask = Task { [weak self] in
                 for await _ in stream {
                     guard !Task.isCancelled, let self else { break }
-                    if !self.isSavePaused {
-                        self.isOutdated = true
+                    if !isSavePaused {
+                        isOutdated = true
                     }
                 }
             }
@@ -151,6 +151,9 @@
                 FSEventStreamRelease(stream)
                 eventStream = nil
             }
+            // Invalidation prevents new callbacks, but one may already be queued.
+            // Drain it before releasing the context pointer it receives.
+            queue.sync {}
             if let ptr = matcherBoxPtr {
                 Unmanaged<EventMatcherBox>.fromOpaque(ptr).release()
                 matcherBoxPtr = nil
@@ -182,8 +185,8 @@
             let generation = saveGeneration
             Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(600))
-                guard let self, self.saveGeneration == generation else { return }
-                self.isSavePaused = false
+                guard let self, saveGeneration == generation else { return }
+                isSavePaused = false
             }
         }
 

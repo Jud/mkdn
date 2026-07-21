@@ -292,8 +292,10 @@
                 docState.switchMode(to: .previewOnly)
             case "sideBySide":
                 docState.switchMode(to: .sideBySide)
+            case "board":
+                docState.switchMode(to: .board)
             default:
-                return .error("Unknown mode: \(mode). Use: previewOnly, sideBySide")
+                return .error("Unknown mode: \(mode). Use: previewOnly, sideBySide, board")
             }
             try? await signal.awaitPreparedRender(timeout: .seconds(5))
             return .ok(message: "Mode: \(mode)")

@@ -181,6 +181,12 @@
                         documentState?.switchMode(to: .sideBySide)
                     }
                     .keyboardShortcut("2", modifiers: .command)
+
+                    Button("Board Mode") {
+                        documentState?.switchMode(to: .board)
+                    }
+                    .keyboardShortcut("3", modifiers: .command)
+                    .disabled(!(documentState?.isAutobahnBoardAvailable ?? false))
                 }
 
                 Section {

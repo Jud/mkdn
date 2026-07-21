@@ -97,7 +97,7 @@ final class TestHarnessClient: @unchecked Sendable {
 
     // MARK: - Mode Commands
 
-    /// Switch the view mode (`"previewOnly"` or `"sideBySide"`).
+    /// Switch the view mode (`"previewOnly"`, `"sideBySide"`, or `"board"`).
     func switchMode(
         _ mode: String,
         timeout: Duration = .seconds(15)

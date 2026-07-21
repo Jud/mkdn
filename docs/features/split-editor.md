@@ -61,7 +61,7 @@ Data flow for an edit-save cycle:
 | `Features/Editor/Views/SplitEditorView.swift` | Composes `ResizableSplitView` with `MarkdownEditorView` (left) and `MarkdownPreviewView` (right) |
 | `Features/Editor/Views/MarkdownEditorView.swift` | `TextEditor` wrapper: monospaced font, theme colors, focus border, `@FocusState` tracking |
 | `Features/Editor/Views/ResizableSplitView.swift` | Generic split container: `snappedSplitRatio()` function, drag gesture, hover feedback, min-width clamping |
-| `Core/FileWatcher/FileWatcher.swift` | DispatchSource watcher with `pauseForSave()` / `resumeAfterSave()` for save-conflict avoidance |
+| `Core/FileWatcher/FileWatcher.swift` | Path-based FSEvents watcher with `pauseForSave()` / `resumeAfterSave()` for save-conflict avoidance |
 
 ### Tests (`mkdnTests/`)
 

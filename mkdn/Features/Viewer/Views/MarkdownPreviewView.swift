@@ -105,6 +105,8 @@
                         documentHeightModel: textStorageResult.documentHeightModel,
                         resolvedComments: resolvedComments,
                         anchorTape: anchorTape,
+                        commentStore: documentState,
+                        commentSelectorTransform: nil,
                         commentRevision: commentRevision,
                         mapState: mapState,
                         progressiveSession: progressiveSession,

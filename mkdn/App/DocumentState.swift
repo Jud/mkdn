@@ -54,8 +54,21 @@
 
         // MARK: - View Mode
 
-        /// Current display mode: preview-only or side-by-side editing.
+        /// Current display mode: preview, editing, or an Autobahn board projection.
         public var viewMode: ViewMode = .previewOnly
+
+        // MARK: - Autobahn Projection
+
+        /// Config resolved beside the current backlog.
+        public private(set) var autobahnConfiguration = AutobahnConfiguration.defaults
+
+        /// Whether the current file parses as the configured Autobahn backlog.
+        public private(set) var isAutobahnBoardAvailable = false
+
+        /// Whether the configured local server answered for this exact backlog.
+        public private(set) var isAutobahnServerRunning = false
+
+        @ObservationIgnored private var autobahnProbeTask: Task<Void, Never>?
 
         // MARK: - Mode Overlay State
 
@@ -85,9 +98,9 @@
         /// Whether the document minimap replaces the slim marker track in the gutter.
         public var isMinimapVisible = false
 
-        /// Whether the minimap toggle is meaningful: a markdown document is loaded.
+        /// Whether the minimap toggle is meaningful for the rendered Markdown surface.
         public var canShowMinimap: Bool {
-            currentFileURL != nil && fileKind == .markdown
+            currentFileURL != nil && fileKind == .markdown && viewMode != .board
         }
 
         /// Current sidebar width in points.
@@ -124,10 +137,18 @@
                 fileWatcher.acknowledge()
                 return
             }
+            let isNewDocument = currentFileURL != url
+            autobahnProbeTask?.cancel()
             currentFileURL = url
             fileKind = url.fileKind ?? .plainText
             markdownContent = content
             lastSavedContent = content
+            updateAutobahnProjection(
+                for: url,
+                content: content,
+                autoSelectBoard: isNewDocument,
+                probeServer: true
+            )
             fileWatcher.watch(url: url)
             NSDocumentController.shared.noteNewRecentDocumentURL(url)
         }
@@ -139,6 +160,12 @@
             defer { fileWatcher.resumeAfterSave() }
             try markdownContent.write(to: url, atomically: true, encoding: .utf8)
             lastSavedContent = markdownContent
+            updateAutobahnProjection(
+                for: url,
+                content: markdownContent,
+                autoSelectBoard: false,
+                probeServer: false
+            )
         }
 
         // MARK: - Comments
@@ -219,7 +246,8 @@
         /// when the edit doesn't apply in memory (e.g. unknown id).
         @discardableResult
         private func mutateComments(_ edit: (String) -> String?) -> Bool {
-            guard let next = edit(markdownContent) else { return false }
+            guard let edited = edit(markdownContent) else { return false }
+            let next = canonicalCommentPlacement(in: edited)
             markdownContent = next
             persistSidecarEdit(edit)
             return true
@@ -232,7 +260,8 @@
             guard let url = currentFileURL else { return }
             do {
                 let onDisk = try String(contentsOf: url, encoding: .utf8)
-                guard let written = edit(onDisk) else { return }
+                guard let edited = edit(onDisk) else { return }
+                let written = canonicalCommentPlacement(in: edited)
                 fileWatcher.pauseForSave()
                 defer { fileWatcher.resumeAfterSave() }
                 try written.write(to: url, atomically: true, encoding: .utf8)
@@ -245,10 +274,32 @@
             }
         }
 
+        private func canonicalCommentPlacement(in content: String) -> String {
+            guard isAutobahnBoardAvailable,
+                  let firstLane = autobahnConfiguration.lanes.first
+            else { return content }
+            return CommentSidecar.moveBeforeHeading(firstLane, in: content)
+        }
+
         /// Reload the file from disk.
         public func reloadFile() throws {
             guard let url = currentFileURL else { return }
             try loadFile(at: url)
+        }
+
+        /// Refresh an active Autobahn board from its Markdown source without
+        /// overwriting unsaved document edits. Focused card drafts live outside
+        /// `markdownContent`, so they remain intact and retain conflict checking.
+        @discardableResult
+        public func reloadAutobahnBoardFromDiskIfSafe() throws -> Bool {
+            guard viewMode == .board,
+                  currentFileURL != nil,
+                  !hasUnsavedChanges
+            else { return false }
+
+            let previousContent = markdownContent
+            try reloadFile()
+            return markdownContent != previousContent
         }
 
         /// Save the current content to a new file location chosen by the user.
@@ -273,6 +324,12 @@
                 try markdownContent.write(to: url, atomically: true, encoding: .utf8)
                 currentFileURL = url
                 lastSavedContent = markdownContent
+                updateAutobahnProjection(
+                    for: url,
+                    content: markdownContent,
+                    autoSelectBoard: true,
+                    probeServer: true
+                )
                 fileWatcher.watch(url: url)
                 NSDocumentController.shared.noteNewRecentDocumentURL(url)
             } catch {
@@ -282,8 +339,121 @@
 
         /// Switch view mode and trigger the ephemeral overlay.
         public func switchMode(to mode: ViewMode) {
+            guard mode != .board || isAutobahnBoardAvailable else { return }
             viewMode = mode
-            modeOverlayLabel = mode == .previewOnly ? "Preview" : "Edit"
+            switch mode {
+            case .previewOnly:
+                modeOverlayLabel = "Preview"
+            case .sideBySide:
+                modeOverlayLabel = "Edit"
+            case .board:
+                modeOverlayLabel = "Board"
+            }
+        }
+
+        /// Replace one card's exact Markdown block and persist it atomically.
+        public func updateAutobahnCard(
+            id: String,
+            rawMarkdown: String,
+            expectedRawMarkdown: String,
+            allowOverwriteIfChanged: Bool = false
+        ) throws {
+            try applyAutobahnEdit { board in
+                if !allowOverwriteIfChanged,
+                   board.rawMarkdown(forCardID: id) != expectedRawMarkdown
+                {
+                    throw AutobahnBoardError.cardChangedExternally
+                }
+                return try (board.replacingCard(id: id, with: rawMarkdown), ())
+            }
+        }
+
+        /// Reload one card from the latest on-disk backlog and reconcile the board view.
+        public func reloadAutobahnCardMarkdown(id: String) throws -> String {
+            let disk = try readAutobahnFromDisk()
+            guard let raw = disk.board.rawMarkdown(forCardID: id) else {
+                throw AutobahnBoardError.cardNotFound(id)
+            }
+            adoptAutobahnDiskContent(disk)
+            return raw
+        }
+
+        /// Replace one pinned card while protecting its focused draft from
+        /// external edits.
+        public func updateAutobahnPinnedNote(
+            at index: Int,
+            rawMarkdown: String,
+            expectedRawMarkdown: String,
+            allowOverwriteIfChanged: Bool = false
+        ) throws {
+            try applyAutobahnEdit { board in
+                guard board.pinnedNotes.indices.contains(index) else {
+                    throw AutobahnBoardError.pinnedNoteNotFound
+                }
+                let current = board.pinnedNotes[index].markdown
+                if !allowOverwriteIfChanged, current != expectedRawMarkdown {
+                    throw AutobahnBoardError.pinnedNoteChangedExternally
+                }
+                return try (board.replacingPinnedNote(at: index, with: rawMarkdown), ())
+            }
+        }
+
+        /// Reload one pinned card from the latest on-disk backlog and reconcile
+        /// the board without discarding an open draft.
+        public func reloadAutobahnPinnedNoteMarkdown(at index: Int) throws -> String {
+            let disk = try readAutobahnFromDisk()
+            guard disk.board.pinnedNotes.indices.contains(index) else {
+                throw AutobahnBoardError.pinnedNoteNotFound
+            }
+            let raw = disk.board.pinnedNotes[index].markdown
+            adoptAutobahnDiskContent(disk)
+            return raw
+        }
+
+        /// Persist a new pinned card only after its focused draft is saved.
+        public func addAutobahnPinnedNote(rawMarkdown: String) throws {
+            try applyAutobahnEdit { board in
+                try (board.addingPinnedNote(rawMarkdown: rawMarkdown), ())
+            }
+        }
+
+        /// Reorder pins in Markdown. The first pin is presented as the board banner.
+        public func moveAutobahnPinnedNote(
+            from sourceIndex: Int,
+            to destinationIndex: Int,
+            expectedRawMarkdown: String
+        ) throws {
+            try applyAutobahnEdit { board in
+                guard board.pinnedNotes.indices.contains(sourceIndex) else {
+                    throw AutobahnBoardError.pinnedNoteNotFound
+                }
+                if board.pinnedNotes[sourceIndex].markdown != expectedRawMarkdown {
+                    throw AutobahnBoardError.pinnedNoteChangedExternally
+                }
+                return try (
+                    board.movingPinnedNote(from: sourceIndex, to: destinationIndex),
+                    ()
+                )
+            }
+        }
+
+        /// Move one whole card block to a lane or before another card.
+        public func moveAutobahnCard(
+            id: String,
+            toLane lane: String,
+            beforeCardID: String? = nil
+        ) throws {
+            try applyAutobahnEdit { board in
+                try (board.movingCard(id: id, toLane: lane, beforeCardID: beforeCardID), ())
+            }
+        }
+
+        /// Persist a new-card draft after its focused edit is complete.
+        public func addAutobahnCard(rawMarkdown: String, toLane lane: String) throws {
+            try applyAutobahnEdit { board in
+                let creation = try board.addingCard(rawMarkdown: rawMarkdown, toLane: lane)
+                return (creation.source, ())
+            }
         }
 
         /// Toggle sidebar visibility.
@@ -299,6 +469,99 @@
         /// Toggle the document minimap (it swaps in for the marker track).
         public func toggleMinimap() {
             isMinimapVisible.toggle()
+        }
+
+        private func updateAutobahnProjection(
+            for url: URL,
+            content: String,
+            autoSelectBoard: Bool,
+            probeServer: Bool
+        ) {
+            let configuration = AutobahnConfiguration.load(forBacklogURL: url)
+            let board = AutobahnBoardDocument(source: content, configuration: configuration)
+            let available = fileKind == .markdown
+                && configuration.matchesBacklogFile(url)
+                && board.isValid
+
+            autobahnConfiguration = configuration
+            isAutobahnBoardAvailable = available
+
+            if !available {
+                isAutobahnServerRunning = false
+                if viewMode == .board { viewMode = .previewOnly }
+                return
+            }
+            if autoSelectBoard { viewMode = .board }
+            guard probeServer else { return }
+
+            isAutobahnServerRunning = false
+            let generation = loadGeneration
+            autobahnProbeTask = Task { [weak self] in
+                let running = await AutobahnServerDetector.isRunning(
+                    configuration: configuration,
+                    backlogURL: url
+                )
+                guard !Task.isCancelled,
+                      let self,
+                      loadGeneration == generation,
+                      currentFileURL == url
+                else {
+                    return
+                }
+                isAutobahnServerRunning = running
+            }
+        }
+
+        private func applyAutobahnEdit<Value>(
+            _ edit: (AutobahnBoardDocument) throws -> (String, Value)
+        ) throws -> Value {
+            let disk = try readAutobahnFromDisk()
+            let (updated, value) = try edit(disk.board)
+
+            fileWatcher.pauseForSave()
+            defer { fileWatcher.resumeAfterSave() }
+            try updated.write(to: disk.url, atomically: true, encoding: .utf8)
+            markdownContent = updated
+            lastSavedContent = updated
+            updateAutobahnProjection(
+                for: disk.url,
+                content: updated,
+                autoSelectBoard: false,
+                probeServer: false
+            )
+            return value
+        }
+
+        private struct AutobahnDiskDocument {
+            let url: URL
+            let content: String
+            let board: AutobahnBoardDocument
+        }
+
+        private func readAutobahnFromDisk() throws -> AutobahnDiskDocument {
+            guard let url = currentFileURL else { throw AutobahnBoardError.invalidBoard }
+            guard !hasUnsavedChanges else { throw AutobahnBoardError.unsavedChanges }
+
+            let configuration = AutobahnConfiguration.load(forBacklogURL: url)
+            guard configuration.matchesBacklogFile(url) else {
+                throw AutobahnBoardError.invalidBoard
+            }
+            let content = try String(contentsOf: url, encoding: .utf8)
+            let board = AutobahnBoardDocument(source: content, configuration: configuration)
+            guard board.isValid else { throw AutobahnBoardError.invalidBoard }
+            return AutobahnDiskDocument(url: url, content: content, board: board)
+        }
+
+        private func adoptAutobahnDiskContent(_ disk: AutobahnDiskDocument) {
+            markdownContent = disk.content
+            lastSavedContent = disk.content
+            fileWatcher.acknowledge()
+            updateAutobahnProjection(
+                for: disk.url,
+                content: disk.content,
+                autoSelectBoard: false,
+                probeServer: false
+            )
         }
     }
 #endif

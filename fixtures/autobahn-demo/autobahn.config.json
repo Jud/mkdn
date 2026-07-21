@@ -1,0 +1,7 @@
+{
+  "backlog": "BACKLOG.md",
+  "docs": ["STORY.md"],
+  "lanes": ["Now", "Next", "Later"],
+  "prefix": "DEMO",
+  "port": 4780
+}
