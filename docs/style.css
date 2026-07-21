@@ -338,6 +338,20 @@ pre.comments-code {
   gap: 1.5rem;
 }
 
+.feature-card.feature-wide {
+  grid-column: 1 / -1;
+}
+
+.feature-card a {
+  color: var(--blue);
+  text-decoration: none;
+}
+
+.feature-card a:hover,
+.feature-card a:focus-visible {
+  text-decoration: underline;
+}
+
 .feature-card {
   background: var(--base02);
   border: 1px solid rgba(147, 161, 161, 0.08);
