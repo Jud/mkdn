@@ -2,10 +2,10 @@ import Foundation
 
 /// A markdown document split into its renderable body and its comment metadata.
 ///
-/// Comments live only in the EOF ``CommentSidecar`` block. Parsing strips that
-/// block and any stray inline `<mkdn-comment …/>` markers (from the retired
-/// inline-anchor format) so neither reaches the renderer; the body renders as
-/// ordinary markdown and comments anchor to it by content.
+/// Parsing strips the ``CommentSidecar`` block and any stray inline
+/// `<mkdn-comment …/>` markers (from the retired inline-anchor format) so neither
+/// reaches the renderer; the body renders as ordinary markdown and comments
+/// anchor to it by content.
 struct CommentDocument: Equatable {
     let body: String
     let entries: [CommentSidecar.Entry]
@@ -15,14 +15,16 @@ struct CommentDocument: Equatable {
         var text = raw
         if let decoded = CommentSidecar.decode(from: raw) {
             entries = decoded.entries
-            text.removeSubrange(decoded.blockRange)
+            text = CommentSidecar.removingBlock(from: raw, decoded: decoded)
         }
         var body = stripInlineMarkers(text)
         // Trim trailing newlines (they never affect rendering): removing a sidecar
         // leaves the separator newlines behind, so trimming keeps `body` stable
         // across the no-sidecar↔sidecar transition — the comment-only-change
         // detector stays exact and adding the first comment doesn't force a rebuild.
-        while body.last?.isNewline == true { body.removeLast() }
+        while body.last?.isNewline == true {
+            body.removeLast()
+        }
         return Self(body: body, entries: entries)
     }
 
@@ -43,7 +45,8 @@ struct CommentDocument: Equatable {
             if inside.last == "/", !inside.contains("<") {
                 let attributes = inside.dropLast()
                 if let id = attributeValue("id", in: attributes), !id.isEmpty,
-                   let edge = attributeValue("edge", in: attributes), edge == "start" || edge == "end" {
+                   let edge = attributeValue("edge", in: attributes), edge == "start" || edge == "end"
+                {
                     result += text[copiedUpTo ..< open.lowerBound]
                     copiedUpTo = text.index(after: gt)
                     search = copiedUpTo

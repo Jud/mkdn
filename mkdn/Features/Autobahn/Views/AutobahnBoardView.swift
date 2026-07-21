@@ -1,4 +1,5 @@
 #if os(macOS)
+    import AppKit
     import SwiftUI
 
     /// A quiet, document-native projection of an Autobahn backlog.
@@ -8,13 +9,61 @@
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
         @State private var selectedCardID: String?
-        @State private var isEditing = false
-        @State private var isCreating = false
-        @State private var creationLane: String?
-        @State private var originalMarkdown = ""
-        @State private var draftMarkdown = ""
+        @State private var editor: EditorSession?
         @State private var operationError: String?
-        @State private var hasEditConflict = false
+        @State private var keyMonitor: Any?
+        @State private var dropTargets: [AutobahnDropTarget] = []
+        @State private var cardDrag: CardDrag?
+        @State private var pinnedDropTargets: [AutobahnPinnedDropTarget] = []
+        @State private var pinnedDrag: PinnedDrag?
+
+        private enum EditorTarget {
+            case card(id: String)
+            case newCard(id: String, lane: String)
+            case pin(index: Int)
+            case newPin
+
+            var isNewCard: Bool {
+                if case .newCard = self { true } else { false }
+            }
+        }
+
+        private struct EditorSession {
+            let target: EditorTarget
+            var title: String
+            var originalMarkdown: String
+            var draftMarkdown: String
+            var hasConflict = false
+
+            var reference: String {
+                switch target {
+                case let .card(id), let .newCard(id, _): id
+                case .newPin: "New pin"
+                case .pin: "Pinned"
+                }
+            }
+
+            var conflictSubject: String {
+                switch target {
+                case .pin, .newPin: "pinned card"
+                case .card, .newCard: "card"
+                }
+            }
+        }
+
+        private struct CardDrag {
+            let id: String
+            let location: CGPoint
+            let grabOffset: CGSize?
+            let placement: AutobahnDropPlacement?
+        }
+
+        private struct PinnedDrag {
+            let index: Int
+            let location: CGPoint
+            let grabOffset: CGSize?
+            let placement: AutobahnPinnedDropPlacement?
+        }
 
         private var board: AutobahnBoardDocument {
             AutobahnBoardDocument(
@@ -28,6 +77,13 @@
             return board.cards.first { $0.id == selectedCardID }
         }
 
+        private var editorDraft: Binding<String> {
+            Binding(
+                get: { editor?.draftMarkdown ?? "" },
+                set: { editor?.draftMarkdown = $0 }
+            )
+        }
+
         private var colors: ThemeColors {
             appSettings.theme.colors
         }
@@ -39,11 +95,23 @@
             }
         }
 
+        private var motion: MotionPreference {
+            MotionPreference(reduceMotion: reduceMotion)
+        }
+
+        private var cardModeTransition: AnyTransition {
+            guard !reduceMotion else { return .opacity }
+            return .asymmetric(
+                insertion: .opacity.combined(with: .offset(y: 8)),
+                removal: .opacity.combined(with: .offset(y: -4))
+            )
+        }
+
         var body: some View {
             ZStack {
                 boardSurface
 
-                if isEditing || selectedCard != nil {
+                if editor != nil || selectedCard != nil {
                     detailOverlay
                         .transition(.opacity.combined(with: .scale(scale: 0.985)))
                         .zIndex(10)
@@ -52,21 +120,24 @@
             .background(colors.background)
             .environment(\.colorScheme, boardColorScheme)
             .animation(reduceMotion ? nil : AnimationConstants.quickShift, value: selectedCardID)
-            .onExitCommand(perform: handleEscape)
+            .onAppear {
+                installKeyMonitor()
+                reloadExternalBoardChangeIfNeeded()
+            }
+            .onDisappear(perform: removeKeyMonitor)
             .onChange(of: documentState.markdownContent) {
-                if !isEditing, selectedCardID != nil, selectedCard == nil {
+                if editor == nil, selectedCardID != nil, selectedCard == nil {
                     selectedCardID = nil
                 }
+            }
+            .onChange(of: documentState.isFileOutdated) { _, isOutdated in
+                if isOutdated { reloadExternalBoardChangeIfNeeded() }
             }
         }
 
         private var boardSurface: some View {
             VStack(spacing: 0) {
                 boardHeader
-
-                if let note = board.pinnedNotes.first {
-                    pinnedNote(note)
-                }
 
                 if let operationError {
                     Text(operationError)
@@ -89,7 +160,10 @@
                                     showsLeadingRule: index > 0,
                                     theme: appSettings.theme,
                                     onOpen: openCard,
-                                    onMove: moveCard
+                                    draggedCardID: cardDrag?.id,
+                                    dropPlacement: cardDrag?.placement,
+                                    onDragChanged: updateCardDrag,
+                                    onDragEnded: finishCardDrag
                                 )
                             }
                         }
@@ -105,73 +179,138 @@
                     .scrollIndicators(.automatic)
                 }
             }
+            .coordinateSpace(name: AutobahnBoardCoordinateSpace.name)
+            .onPreferenceChange(AutobahnDropTargetPreferenceKey.self) {
+                dropTargets = $0
+            }
+            .onPreferenceChange(AutobahnPinnedDropTargetPreferenceKey.self) {
+                pinnedDropTargets = $0
+            }
+            .overlay(alignment: .topLeading) {
+                ZStack(alignment: .topLeading) {
+                    cardDragGhost
+                    pinnedCardDragGhost
+                }
+            }
+        }
+
+        @ViewBuilder
+        private var cardDragGhost: some View {
+            if let cardDrag,
+               let card = board.cards.first(where: { $0.id == cardDrag.id }),
+               let source = dropTargets.first(where: { $0.cardID == cardDrag.id }),
+               let grabOffset = cardDrag.grabOffset
+            {
+                AutobahnCardDragGhost(card: card, theme: appSettings.theme)
+                    .frame(width: source.frame.width, height: source.frame.height)
+                    .offset(
+                        x: cardDrag.location.x - grabOffset.width,
+                        y: cardDrag.location.y - grabOffset.height
+                    )
+                    .allowsHitTesting(false)
+                    .zIndex(20)
+            }
+        }
+
+        @ViewBuilder
+        private var pinnedCardDragGhost: some View {
+            if let pinnedDrag,
+               board.pinnedNotes.indices.contains(pinnedDrag.index),
+               let source = pinnedDropTargets.first(where: {
+                   $0.index == pinnedDrag.index
+               }),
+               let grabOffset = pinnedDrag.grabOffset
+            {
+                AutobahnPinnedCardFace(
+                    note: board.pinnedNotes[pinnedDrag.index],
+                    style: source.style,
+                    theme: appSettings.theme
+                )
+                .frame(width: source.frame.width, height: source.frame.height)
+                .offset(
+                    x: pinnedDrag.location.x - grabOffset.width,
+                    y: pinnedDrag.location.y - grabOffset.height
+                )
+                .allowsHitTesting(false)
+                .zIndex(21)
+            }
         }
 
         private var boardHeader: some View {
-            HStack(spacing: 14) {
-                Circle()
-                    .fill(colors.accent)
-                    .frame(width: 9, height: 9)
-                    .shadow(color: colors.accent.opacity(0.18), radius: 0, x: 0, y: 0)
-                    .overlay(Circle().stroke(colors.accent.opacity(0.12), lineWidth: 6))
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 14) {
+                    Spacer(minLength: 16)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(documentState.currentFileURL?.lastPathComponent ?? "Backlog")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(colors.foreground)
-                    Text(documentState.currentFileURL?.deletingLastPathComponent().path ?? "")
-                        .font(.system(size: 11))
-                        .foregroundStyle(colors.foregroundSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
+                    HStack(spacing: 7) {
+                        Circle()
+                            .fill(documentState.isAutobahnServerRunning
+                                ? colors.accent : colors.foregroundSecondary.opacity(0.45))
+                            .frame(width: 5, height: 5)
+                        Text(documentState.isAutobahnServerRunning
+                            ? "Server running" : "Local Markdown")
+                            .font(.caption)
+                            .foregroundStyle(colors.foregroundSecondary)
+                    }
 
-                Spacer(minLength: 20)
-
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(documentState.isAutobahnServerRunning
-                            ? colors.accent : colors.foregroundSecondary.opacity(0.45))
-                        .frame(width: 5, height: 5)
-                    Text(documentState.isAutobahnServerRunning
-                        ? "Autobahn connected" : "Markdown-backed")
+                    Text("P for new pin")
                         .font(.caption)
                         .foregroundStyle(colors.foregroundSecondary)
-                }
+                        .accessibilityLabel("Press P to create a pinned card")
+                        .help("Create a pinned card")
 
-                Button(action: beginNewCard) {
-                    Label("New Card", systemImage: "plus")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Create a card in \(defaultCreationLane)")
-            }
-            .padding(.horizontal, 28)
-            .padding(.vertical, 20)
-        }
-
-        private func pinnedNote(_ note: AutobahnPinnedNote) -> some View {
-            HStack(alignment: .firstTextBaseline, spacing: 14) {
-                Text(note.title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(colors.foreground)
-                Text(note.summary)
-                    .font(.system(size: 12))
-                    .foregroundStyle(colors.foregroundSecondary)
-                    .lineLimit(2)
-                Spacer(minLength: 12)
-                if board.pinnedNotes.count > 1 {
-                    Text("+\(board.pinnedNotes.count - 1) notes")
-                        .font(.caption2)
+                    Text("N for new card")
+                        .font(.caption)
                         .foregroundStyle(colors.foregroundSecondary)
+                        .accessibilityLabel("Press N to create a card")
+                        .help("Create a card in \(defaultCreationLane)")
                 }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 28)
-            .padding(.vertical, 13)
-            .overlay(alignment: .top) {
-                Rectangle().fill(colors.border.opacity(0.45)).frame(height: 1)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 11)
+
+                if let banner = board.pinnedNotes.first {
+                    AutobahnPinnedCard(
+                        note: banner,
+                        index: 0,
+                        style: .banner,
+                        theme: appSettings.theme,
+                        isBeingDragged: pinnedDrag?.index == 0,
+                        dropEdge: pinnedDrag?.placement?.targetIndex == 0
+                            ? pinnedDrag?.placement?.edge : nil,
+                        onOpen: { beginEditingPinnedNote(at: 0) },
+                        onDragChanged: updatePinnedNoteDrag,
+                        onDragEnded: finishPinnedNoteDrag
+                    )
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, board.pinnedNotes.count > 1 ? 10 : 14)
+
+                    if board.pinnedNotes.count > 1 {
+                        ScrollView(.horizontal) {
+                            HStack(spacing: 10) {
+                                ForEach(
+                                    Array(board.pinnedNotes.enumerated().dropFirst()),
+                                    id: \.offset
+                                ) { index, pinned in
+                                    AutobahnPinnedCard(
+                                        note: pinned,
+                                        index: index,
+                                        style: .card,
+                                        theme: appSettings.theme,
+                                        isBeingDragged: pinnedDrag?.index == index,
+                                        dropEdge: pinnedDrag?.placement?.targetIndex == index
+                                            ? pinnedDrag?.placement?.edge : nil,
+                                        onOpen: { beginEditingPinnedNote(at: index) },
+                                        onDragChanged: updatePinnedNoteDrag,
+                                        onDragEnded: finishPinnedNoteDrag
+                                    )
+                                    .frame(width: 220)
+                                }
+                            }
+                            .padding(.horizontal, 28)
+                            .padding(.bottom, 14)
+                        }
+                        .scrollIndicators(.hidden)
+                    }
+                }
             }
             .overlay(alignment: .bottom) {
                 Rectangle().fill(colors.border.opacity(0.45)).frame(height: 1)
@@ -185,33 +324,38 @@
                     .contentShape(Rectangle())
                     .onTapGesture(perform: closeDetail)
 
-                Group {
-                    if isEditing {
-                        AutobahnCardEditor(
-                            cardID: selectedCardID ?? "New card",
-                            draft: $draftMarkdown,
+                ZStack {
+                    if let editor {
+                        AutobahnMarkdownEditor(
+                            reference: editor.reference,
+                            title: editor.title,
+                            conflictSubject: editor.conflictSubject,
+                            draft: editorDraft,
                             errorMessage: operationError,
-                            hasConflict: hasEditConflict,
+                            hasConflict: editor.hasConflict,
                             theme: appSettings.theme,
-                            onSave: saveFocusedEdit,
-                            onCancel: cancelFocusedEdit,
-                            onReload: reloadFocusedEdit,
-                            onWriteAnyway: writeFocusedEditAnyway
+                            onSave: saveEditor,
+                            onCancel: cancelEditor,
+                            onReload: reloadEditor,
+                            onWriteAnyway: writeEditorAnyway
                         )
+                        .transition(cardModeTransition)
+                        .zIndex(2)
                     } else if let selectedCard {
                         AutobahnCardDetail(
                             card: selectedCard,
-                            theme: appSettings.theme,
-                            scaleFactor: appSettings.scaleFactor,
-                            baseURL: documentState.currentFileURL?.deletingLastPathComponent(),
-                            onEdit: { beginEditing(selectedCard) },
-                            onClose: closeDetail
+                            rawMarkdown: board.rawMarkdown(forCardID: selectedCard.id)
+                                ?? selectedCard.markdownBody,
+                            theme: appSettings.theme
                         )
+                        .transition(cardModeTransition)
                     }
                 }
                 .frame(maxWidth: 660, maxHeight: 720)
                 .padding(36)
+                .animation(motion.resolved(.crossfade), value: editor != nil)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
 
         private var defaultCreationLane: String {
@@ -222,20 +366,49 @@
 
         private func openCard(_ card: AutobahnCard) {
             operationError = nil
-            hasEditConflict = false
             selectedCardID = card.id
+        }
+
+        private func beginEditingPinnedNote(at index: Int) {
+            guard board.pinnedNotes.indices.contains(index) else { return }
+            let pinned = board.pinnedNotes[index]
+            operationError = nil
+            selectedCardID = nil
+            editor = EditorSession(
+                target: .pin(index: index),
+                title: pinned.title,
+                originalMarkdown: pinned.markdown,
+                draftMarkdown: pinned.markdown
+            )
+        }
+
+        private func beginNewPinnedNote() {
+            operationError = nil
+            selectedCardID = nil
+            let draft = board.newPinnedNoteMarkdown()
+            editor = EditorSession(
+                target: .newPin,
+                title: "New pinned card",
+                originalMarkdown: "",
+                draftMarkdown: draft
+            )
         }
 
         private func beginEditing(_ card: AutobahnCard) {
             guard let raw = board.rawMarkdown(forCardID: card.id) else { return }
             operationError = nil
-            hasEditConflict = false
             selectedCardID = card.id
-            originalMarkdown = raw
-            draftMarkdown = raw
-            isCreating = false
-            creationLane = nil
-            isEditing = true
+            editor = EditorSession(
+                target: .card(id: card.id),
+                title: card.title,
+                originalMarkdown: raw,
+                draftMarkdown: raw
+            )
+        }
+
+        private func beginEditingSelectedCard() {
+            guard editor == nil, let selectedCard else { return }
+            beginEditing(selectedCard)
         }
 
         private func beginNewCard() {
@@ -248,87 +421,111 @@
                 )
                 guard let raw = projected.rawMarkdown(forCardID: creation.id) else { return }
                 operationError = nil
-                hasEditConflict = false
                 selectedCardID = creation.id
-                originalMarkdown = ""
-                draftMarkdown = raw
-                isCreating = true
-                creationLane = lane
-                isEditing = true
+                editor = EditorSession(
+                    target: .newCard(id: creation.id, lane: lane),
+                    title: "New card",
+                    originalMarkdown: "",
+                    draftMarkdown: raw
+                )
             } catch {
                 operationError = error.localizedDescription
             }
         }
 
-        private func saveFocusedEdit() {
-            guard let selectedCardID else { return }
+        private func saveEditor() {
+            guard let editor else { return }
             do {
-                if isCreating, let creationLane {
-                    _ = try documentState.addAutobahnCard(
-                        rawMarkdown: draftMarkdown,
-                        toLane: creationLane
+                switch editor.target {
+                case let .newCard(_, lane):
+                    try documentState.addAutobahnCard(
+                        rawMarkdown: editor.draftMarkdown,
+                        toLane: lane
                     )
-                } else {
+                case let .card(id):
                     try documentState.updateAutobahnCard(
-                        id: selectedCardID,
-                        rawMarkdown: draftMarkdown,
-                        expectedRawMarkdown: originalMarkdown
+                        id: id,
+                        rawMarkdown: editor.draftMarkdown,
+                        expectedRawMarkdown: editor.originalMarkdown
+                    )
+                case .newPin:
+                    try documentState.addAutobahnPinnedNote(rawMarkdown: editor.draftMarkdown)
+                case let .pin(index):
+                    try documentState.updateAutobahnPinnedNote(
+                        at: index,
+                        rawMarkdown: editor.draftMarkdown,
+                        expectedRawMarkdown: editor.originalMarkdown
                     )
                 }
                 operationError = nil
-                hasEditConflict = false
-                isEditing = false
-                isCreating = false
-                creationLane = nil
-            } catch AutobahnBoardError.cardChangedExternally {
+                self.editor = nil
+            } catch AutobahnBoardError.cardChangedExternally,
+                AutobahnBoardError.pinnedNoteChangedExternally
+            {
                 operationError = nil
-                hasEditConflict = true
+                self.editor?.hasConflict = true
             } catch {
                 operationError = error.localizedDescription
             }
         }
 
-        private func reloadFocusedEdit() {
-            guard let selectedCardID else { return }
+        private func reloadEditor() {
+            guard let editor else { return }
             do {
-                let latest = try documentState.reloadAutobahnCardMarkdown(id: selectedCardID)
-                originalMarkdown = latest
-                draftMarkdown = latest
+                let latest: String
+                switch editor.target {
+                case let .card(id):
+                    latest = try documentState.reloadAutobahnCardMarkdown(id: id)
+                case let .pin(index):
+                    latest = try documentState.reloadAutobahnPinnedNoteMarkdown(at: index)
+                case .newCard, .newPin:
+                    return
+                }
+                self.editor?.originalMarkdown = latest
+                self.editor?.draftMarkdown = latest
+                self.editor?.hasConflict = false
                 operationError = nil
-                hasEditConflict = false
             } catch {
                 operationError = error.localizedDescription
             }
         }
 
-        private func writeFocusedEditAnyway() {
-            guard let selectedCardID else { return }
+        private func writeEditorAnyway() {
+            guard let editor else { return }
             do {
-                try documentState.updateAutobahnCard(
-                    id: selectedCardID,
-                    rawMarkdown: draftMarkdown,
-                    expectedRawMarkdown: originalMarkdown,
-                    allowOverwriteIfChanged: true
-                )
+                switch editor.target {
+                case let .card(id):
+                    try documentState.updateAutobahnCard(
+                        id: id,
+                        rawMarkdown: editor.draftMarkdown,
+                        expectedRawMarkdown: editor.originalMarkdown,
+                        allowOverwriteIfChanged: true
+                    )
+                case let .pin(index):
+                    try documentState.updateAutobahnPinnedNote(
+                        at: index,
+                        rawMarkdown: editor.draftMarkdown,
+                        expectedRawMarkdown: editor.originalMarkdown,
+                        allowOverwriteIfChanged: true
+                    )
+                case .newCard, .newPin:
+                    return
+                }
                 operationError = nil
-                hasEditConflict = false
-                isEditing = false
+                self.editor = nil
             } catch {
                 operationError = error.localizedDescription
             }
         }
 
-        private func cancelFocusedEdit() {
+        private func cancelEditor() {
+            if editor?.target.isNewCard == true { selectedCardID = nil }
             operationError = nil
-            hasEditConflict = false
-            isEditing = false
-            if isCreating { selectedCardID = nil }
-            isCreating = false
-            creationLane = nil
+            editor = nil
         }
 
-        private func moveCard(_ id: String, _ lane: String, _ beforeCardID: String?) -> Bool {
-            guard id != beforeCardID else { return false }
+        private func moveCard(_ id: String, _ lane: String, _ beforeCardID: String?) {
+            guard id != beforeCardID else { return }
             do {
                 try documentState.moveAutobahnCard(
                     id: id,
@@ -336,320 +533,155 @@
                     beforeCardID: beforeCardID
                 )
                 operationError = nil
-                return true
             } catch {
                 operationError = error.localizedDescription
-                return false
             }
         }
 
+        private func updateCardDrag(_ id: String, _ location: CGPoint) {
+            let existingOffset = cardDrag?.id == id ? cardDrag?.grabOffset : nil
+            let grabOffset = existingOffset
+                ?? dropTargets.first(where: { $0.cardID == id }).map { source in
+                    CGSize(
+                        width: location.x - source.frame.minX,
+                        height: location.y - source.frame.minY
+                    )
+                }
+            cardDrag = CardDrag(
+                id: id,
+                location: location,
+                grabOffset: grabOffset,
+                placement: resolvedDropPlacement(at: location)
+            )
+        }
+
+        private func finishCardDrag(_ id: String, _ location: CGPoint) {
+            let placement = resolvedDropPlacement(at: location)
+            cardDrag = nil
+            guard let placement else { return }
+            moveCard(id, placement.lane, placement.beforeCardID)
+        }
+
+        private func resolvedDropPlacement(at location: CGPoint) -> AutobahnDropPlacement? {
+            dropTargets
+                .first(where: { $0.frame.contains(location) })?
+                .placement(at: location)
+        }
+
+        private func updatePinnedNoteDrag(_ index: Int, _ location: CGPoint) {
+            let existingOffset = pinnedDrag?.index == index ? pinnedDrag?.grabOffset : nil
+            let grabOffset = existingOffset
+                ?? pinnedDropTargets.first(where: { $0.index == index }).map { source in
+                    CGSize(
+                        width: location.x - source.frame.minX,
+                        height: location.y - source.frame.minY
+                    )
+                }
+            pinnedDrag = PinnedDrag(
+                index: index,
+                location: location,
+                grabOffset: grabOffset,
+                placement: resolvedPinnedDropPlacement(at: location)
+            )
+        }
+
+        private func finishPinnedNoteDrag(_ sourceIndex: Int, _ location: CGPoint) {
+            let placement = resolvedPinnedDropPlacement(at: location)
+            pinnedDrag = nil
+            guard let placement else { return }
+
+            var destinationIndex = placement.insertionIndex
+            if sourceIndex < destinationIndex {
+                destinationIndex -= 1
+            }
+            destinationIndex = min(max(destinationIndex, 0), board.pinnedNotes.count - 1)
+            guard sourceIndex != destinationIndex,
+                  board.pinnedNotes.indices.contains(sourceIndex)
+            else { return }
+            let expectedRawMarkdown = board.pinnedNotes[sourceIndex].markdown
+
+            do {
+                try documentState.moveAutobahnPinnedNote(
+                    from: sourceIndex,
+                    to: destinationIndex,
+                    expectedRawMarkdown: expectedRawMarkdown
+                )
+                operationError = nil
+            } catch {
+                operationError = error.localizedDescription
+            }
+        }
+
+        private func resolvedPinnedDropPlacement(
+            at location: CGPoint
+        ) -> AutobahnPinnedDropPlacement? {
+            pinnedDropTargets
+                .first(where: { $0.frame.contains(location) })?
+                .placement(at: location)
+        }
+
         private func handleEscape() {
-            if isEditing { cancelFocusedEdit() } else { closeDetail() }
+            if editor != nil {
+                cancelEditor()
+            } else {
+                closeDetail()
+            }
+        }
+
+        private func reloadExternalBoardChangeIfNeeded() {
+            guard documentState.isFileOutdated else { return }
+            do {
+                _ = try documentState.reloadAutobahnBoardFromDiskIfSafe()
+            } catch {
+                operationError = error.localizedDescription
+            }
+        }
+
+        private func installKeyMonitor() {
+            guard keyMonitor == nil else { return }
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                guard event.window == nil || event.window === NSApp.keyWindow else { return event }
+                if event.keyCode == 53 {
+                    if MkdnCommands.findTextView()?.commentOverlay != nil { return event }
+                    handleEscape()
+                    return nil
+                }
+                let blockedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
+                let isTyping = (NSApp.keyWindow?.firstResponder as? NSTextView)?.isEditable == true
+                guard event.modifierFlags.intersection(blockedModifiers).isEmpty,
+                      !isTyping,
+                      editor == nil,
+                      let key = event.charactersIgnoringModifiers?.lowercased()
+                else {
+                    return event
+                }
+                switch key {
+                case "e" where selectedCard != nil:
+                    beginEditingSelectedCard()
+                    return nil
+                case "p" where selectedCard == nil:
+                    beginNewPinnedNote()
+                    return nil
+                case "n" where selectedCard == nil:
+                    beginNewCard()
+                    return nil
+                default:
+                    return event
+                }
+            }
+        }
+
+        private func removeKeyMonitor() {
+            guard let keyMonitor else { return }
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
         }
 
         private func closeDetail() {
-            guard !isEditing else { return }
+            guard editor == nil else { return }
             operationError = nil
             selectedCardID = nil
         }
     }
 
-    private struct AutobahnLaneView: View {
-        let lane: AutobahnLane
-        let width: CGFloat
-        let showsLeadingRule: Bool
-        let theme: AppTheme
-        let onOpen: (AutobahnCard) -> Void
-        let onMove: (String, String, String?) -> Bool
-
-        @State private var isDropTargeted = false
-
-        private var isShipped: Bool {
-            lane.name.caseInsensitiveCompare("Shipped") == .orderedSame
-        }
-
-        var body: some View {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(lane.name)
-                        .font(.system(size: 13, weight: .semibold))
-                    Spacer()
-                    Text("\(lane.cards.count)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(theme.colors.foregroundSecondary)
-                }
-                .foregroundStyle(theme.colors.foreground)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 12)
-
-                ForEach(lane.cards) { card in
-                    AutobahnCardDropRow(
-                        card: card,
-                        laneName: lane.name,
-                        theme: theme,
-                        onOpen: onOpen,
-                        onMove: onMove
-                    )
-                }
-
-                if !isShipped {
-                    Color.clear
-                        .frame(maxWidth: .infinity, minHeight: 52)
-                        .contentShape(Rectangle())
-                        .background(theme.colors.accent.opacity(isDropTargeted ? 0.05 : 0))
-                        .dropDestination(for: String.self) { items, _ in
-                            guard let id = items.first else { return false }
-                            return onMove(id, lane.name, nil)
-                        } isTargeted: { isDropTargeted = $0 }
-                }
-            }
-            .frame(width: width, alignment: .top)
-            .padding(.horizontal, 4)
-            .opacity(isShipped ? 0.58 : 1)
-            .overlay(alignment: .leading) {
-                if showsLeadingRule {
-                    Rectangle()
-                        .fill(theme.colors.border.opacity(0.42))
-                        .frame(width: 1)
-                }
-            }
-        }
-    }
-
-    private struct AutobahnCardDropRow: View {
-        let card: AutobahnCard
-        let laneName: String
-        let theme: AppTheme
-        let onOpen: (AutobahnCard) -> Void
-        let onMove: (String, String, String?) -> Bool
-
-        @State private var isHovered = false
-        @State private var isDropTargeted = false
-
-        var body: some View {
-            Group {
-                if card.isDone {
-                    rowButton
-                } else {
-                    rowButton.draggable(card.id)
-                }
-            }
-            .dropDestination(for: String.self) { items, _ in
-                guard !card.isDone, let id = items.first, id != card.id else { return false }
-                return onMove(id, laneName, card.id)
-            } isTargeted: { isDropTargeted = $0 }
-            .overlay(alignment: .top) {
-                Rectangle()
-                    .fill(isDropTargeted ? theme.colors.accent : theme.colors.border.opacity(0.42))
-                    .frame(height: isDropTargeted ? 2 : 1)
-            }
-            .onHover { isHovered = $0 }
-        }
-
-        private var rowButton: some View {
-            Button { onOpen(card) } label: {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Text(card.id)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(theme.colors.foregroundSecondary)
-                        Spacer(minLength: 4)
-                        if let size = card.size, !size.isEmpty {
-                            Text(size)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(theme.colors.foregroundSecondary)
-                                .lineLimit(1)
-                        }
-                    }
-
-                    Text(card.title)
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(theme.colors.foreground)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if !card.summary.isEmpty {
-                        Text(card.summary)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(theme.colors.foregroundSecondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                    }
-
-                    if let status = card.status, !status.isEmpty {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(card.isBlocked
-                                    ? theme.colors.danger : theme.colors.accent.opacity(0.8))
-                                .frame(width: 5, height: 5)
-                            Text(status)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(theme.colors.foregroundSecondary)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 14)
-                .background(theme.colors.foreground.opacity(isHovered ? 0.035 : 0))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint(card.isDone
-                ? "Opens the shipped card" : "Opens the card; drag to reorder")
-        }
-    }
-
-    private struct AutobahnCardDetail: View {
-        let card: AutobahnCard
-        let theme: AppTheme
-        let scaleFactor: CGFloat
-        let baseURL: URL?
-        let onEdit: () -> Void
-        let onClose: () -> Void
-
-        var body: some View {
-            VStack(spacing: 0) {
-                HStack(alignment: .top, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 9) {
-                            Text(card.id)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(theme.colors.foregroundSecondary)
-                            Text(card.isDone ? "Shipped · filed in \(card.sourceLane)" : card.lane)
-                                .font(.caption)
-                                .foregroundStyle(theme.colors.foregroundSecondary)
-                        }
-                        Text(card.title)
-                            .font(.system(size: 23, weight: .semibold))
-                            .foregroundStyle(theme.colors.foreground)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 16)
-                    Button("Edit", action: onEdit)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .keyboardShortcut("e", modifiers: [])
-                    Button(action: onClose) {
-                        Image(systemName: "xmark")
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(theme.colors.foregroundSecondary)
-                    .help("Close")
-                }
-                .padding(22)
-
-                Rectangle()
-                    .fill(theme.colors.border.opacity(0.45))
-                    .frame(height: 1)
-
-                MarkdownContentView(
-                    blocks: MarkdownRenderer.render(text: card.markdownBody, theme: theme),
-                    theme: theme,
-                    scaleFactor: scaleFactor,
-                    baseURL: baseURL
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .background(theme.colors.backgroundSecondary)
-            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.overlay))
-            .overlay {
-                RoundedRectangle(cornerRadius: DesignTokens.Radius.overlay)
-                    .stroke(theme.colors.border.opacity(DesignTokens.Stroke.resting), lineWidth: 1)
-            }
-            .shadow(color: .black.opacity(0.2), radius: 28, y: 14)
-        }
-    }
-
-    private struct AutobahnCardEditor: View {
-        let cardID: String
-        @Binding var draft: String
-        let errorMessage: String?
-        let hasConflict: Bool
-        let theme: AppTheme
-        let onSave: () -> Void
-        let onCancel: () -> Void
-        let onReload: () -> Void
-        let onWriteAnyway: () -> Void
-
-        @FocusState private var editorFocused: Bool
-
-        var body: some View {
-            VStack(spacing: 0) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(cardID)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(theme.colors.foregroundSecondary)
-                        Text("Edit card Markdown")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(theme.colors.foreground)
-                    }
-                    Spacer()
-                    Button("Cancel", action: onCancel)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    Button("Save", action: onSave)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .keyboardShortcut("s", modifiers: .command)
-                }
-                .padding(20)
-
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(.caption)
-                        .foregroundStyle(theme.colors.danger)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 20)
-                        .padding(.bottom, 10)
-                }
-
-                if hasConflict {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("This card changed in another editor")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(theme.colors.foreground)
-                            Text("Which version do you want to keep?")
-                                .font(.caption)
-                                .foregroundStyle(theme.colors.foregroundSecondary)
-                        }
-                        Spacer(minLength: 12)
-                        Button("Use Latest", action: onReload)
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        Button("Keep My Draft", action: onWriteAnyway)
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .tint(theme.colors.warning)
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 12)
-                }
-
-                Rectangle()
-                    .fill(theme.colors.border.opacity(0.45))
-                    .frame(height: 1)
-
-                TextEditor(text: $draft)
-                    .font(.system(size: 13, design: .monospaced))
-                    .foregroundStyle(theme.colors.foreground)
-                    .scrollContentBackground(.hidden)
-                    .background(theme.colors.backgroundSecondary)
-                    .padding(14)
-                    .focused($editorFocused)
-                    .focusEffectDisabled()
-            }
-            .background(theme.colors.backgroundSecondary)
-            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.overlay))
-            .overlay {
-                RoundedRectangle(cornerRadius: DesignTokens.Radius.overlay)
-                    .stroke(theme.colors.border.opacity(DesignTokens.Stroke.engaged), lineWidth: 1)
-            }
-            .shadow(color: .black.opacity(0.2), radius: 28, y: 14)
-            .onAppear { editorFocused = true }
-        }
-    }
 #endif

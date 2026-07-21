@@ -3,11 +3,15 @@
 This small workspace exercises mkdn's native Autobahn board with realistic,
 rich card content.
 
-From an Autobahn checkout, point the server at this directory:
+Open `BACKLOG.md` in mkdn. Its Autobahn schema is enough for mkdn to recognize
+the backlog and open directly into Board mode; no server is required.
+
+To also exercise the optional connection indicator, point an Autobahn server at
+this directory:
 
 ```sh
 node server.mjs /path/to/mkdn/fixtures/autobahn-demo
 ```
 
-Then open `BACKLOG.md` in `mkdn2`. With the server running on port 4780, mkdn
-recognizes the matching backlog and opens directly into Board mode.
+The demo config uses port 4780. mkdn reports the running server but never starts
+or manages it.

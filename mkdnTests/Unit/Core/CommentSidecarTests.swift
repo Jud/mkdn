@@ -52,6 +52,26 @@ struct CommentSidecarTests {
         #expect(raw[decoded.blockRange].hasSuffix("-->"))
     }
 
+    @Test("Moves comments before a board lane and decodes them there")
+    func movesBeforeHeading() throws {
+        let entry = CommentSidecar.Entry(id: "m1", body: "note")
+        let trailing = "# Backlog\n\n## Now\n\n## Next\n\n\(CommentSidecar.encode([entry]))\n"
+
+        let moved = CommentSidecar.moveBeforeHeading("Now", in: trailing)
+        let movedAgain = CommentSidecar.moveBeforeHeading("Now", in: moved)
+        let decoded = try #require(CommentSidecar.decode(from: moved))
+        let marker = try #require(moved.range(of: CommentSidecar.blockOpen))
+        let lane = try #require(moved.range(of: "## Now"))
+        let nextLane = try #require(moved.range(of: "## Next"))
+
+        #expect(decoded.entries == [entry])
+        #expect(decoded.placement == .beforeHeading)
+        #expect(marker.lowerBound < lane.lowerBound)
+        #expect(!moved[nextLane.upperBound...].contains(CommentSidecar.blockOpen))
+        #expect(CommentDocument.parse(moved).body == "# Backlog\n\n## Now\n\n## Next")
+        #expect(movedAgain == moved)
+    }
+
     @Test("Missing prefix/suffix/quote default to empty")
     func tolerantDecode() throws {
         let raw = "<!--mkdn-comments\n{\"v\":1,\"comments\":[{\"id\":\"a\",\"body\":\"b\"}]}\n-->"

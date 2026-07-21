@@ -25,7 +25,7 @@ The file management subsystem spans three layers:
 
 **Coordinator** -- `FileOpenCoordinator` is a `@MainActor @Observable` singleton with a `pendingURLs` queue. The SwiftUI `App` body observes this array and calls `openWindow(value:)` for each URL, then drains the queue via `consumeAll()`. This decouples AppKit event delivery from SwiftUI window creation.
 
-**Per-window state** -- `DocumentState` owns the file lifecycle for a single window: load, save, save-as, reload, and unsaved-changes tracking. It creates a `FileWatcher` that uses `DispatchSource.makeFileSystemObjectSource` (kernel-level `O_EVTONLY` file descriptor) to monitor `.write`, `.rename`, and `.delete` events. The watcher bridges DispatchSource callbacks into an `AsyncStream` consumed by a `Task`, setting `isOutdated = true` on the main actor. Save operations pause the watcher to suppress false-positive events from the app's own writes.
+**Per-window state** -- `DocumentState` owns the file lifecycle for a single window: load, save, save-as, reload, and unsaved-changes tracking. It creates a `FileWatcher` that watches the file's parent directory with path-based FSEvents and filters events to the resolved target path. This survives the write-to-temp-and-atomic-rename saves used by editors and agents, which replace the file's inode and can permanently deafen an fd-bound vnode watcher. The callback yields through an `AsyncStream` consumed by a `Task`, setting `isOutdated = true` on the main actor. Save operations pause the watcher to suppress false-positive events from the app's own writes.
 
 `LinkNavigationHandler` classifies clicked URLs into three destinations -- `.localMarkdown`, `.external`, or `.otherLocalFile` -- by inspecting the scheme and file extension. Relative paths are resolved against the current document's parent directory. Anchor-only links (`#heading`) resolve to the current document.
 
@@ -36,8 +36,8 @@ The file management subsystem spans three layers:
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
 | File-open event routing | `NSApplicationDelegateAdaptor` + `FileOpenCoordinator` queue | Standard AppKit bridge; cleanly separates delegate from SwiftUI window lifecycle |
-| File watching mechanism | `DispatchSource.makeFileSystemObjectSource` with `AsyncStream` bridge | Kernel-level efficiency; no polling. AsyncStream avoids `@MainActor`-isolated closures on the utility queue |
-| Save-pause strategy | `pauseForSave()` / `resumeAfterSave()` with 200ms drain delay | Prevents the app's own write from triggering a false outdated signal |
+| File watching mechanism | Parent-directory FSEvents stream with target-path filtering and `AsyncStream` bridge | Survives inode replacement without polling; the stream also reports delete and recreation |
+| Save-pause strategy | `pauseForSave()` / `resumeAfterSave()` with a generation token and 600ms drain | Outlasts the 300ms FSEvents latency and prevents overlapping saves from resuming too early |
 | Default handler API | `NSWorkspace.setDefaultApplication(at:toOpenContentType:)` | Non-deprecated macOS 12+ API; works on the macOS 14+ deployment target |
 | UTType declaration | `UTImportedTypeDeclarations` (not Exported) | mkdn does not own `net.daringfireball.markdown`; importing avoids conflicts |
 | Open Recent backend | `NSDocumentController.shared` | System manages persistence, item count, and Clear Menu for free |
@@ -49,7 +49,7 @@ The file management subsystem spans three layers:
 
 **Core services:**
 - `mkdn/Core/Services/DefaultHandlerService.swift` -- UTType resolution, `registerAsDefault()`, `isDefault()`, bundle URL fallback logic.
-- `mkdn/Core/FileWatcher/FileWatcher.swift` -- DispatchSource file monitor with AsyncStream bridge, save-pause/resume, acknowledge.
+- `mkdn/Core/FileWatcher/FileWatcher.swift` -- Path-based FSEvents monitor with target filtering, AsyncStream bridge, save-pause/resume, and acknowledge.
 - `mkdn/Core/Markdown/LinkNavigationHandler.swift` -- URL classification (local markdown / external / other local), relative path resolution.
 
 **App layer:**
@@ -66,7 +66,7 @@ The file management subsystem spans three layers:
 | `UniformTypeIdentifiers` | System framework | `UTType("net.daringfireball.markdown")` for default handler registration |
 | `NSWorkspace` | AppKit API | `setDefaultApplication`, `urlForApplication` |
 | `NSDocumentController` | AppKit API | Open Recent tracking, `noteNewRecentDocumentURL`, `clearRecentDocuments` |
-| `DispatchSource.makeFileSystemObjectSource` | libdispatch API | Kernel-level file change monitoring |
+| `FSEventStream` | CoreServices API | Path-based file change monitoring across inode replacement |
 | `NSSavePanel` | AppKit API | Save As file picker |
 | Info.plist `CFBundleDocumentTypes` / `UTImportedTypeDeclarations` | Build config | Registers mkdn with Launch Services for `.md` and `.markdown` |
 
@@ -80,8 +80,8 @@ Queue lifecycle: starts empty; append makes URLs available; `consumeAll()` retur
 **DefaultHandlerServiceTests** (`mkdnTests/Unit/Core/DefaultHandlerServiceTests.swift`, 2 tests):
 Interface contracts: `isDefault()` and `registerAsDefault()` return Bool without crashing. Full integration requires a `.app` bundle context.
 
-**FileWatcherTests** (`mkdnTests/Unit/Core/FileWatcherTests.swift`, 4 tests):
-Initial state: starts not outdated, no watched URL. `acknowledge()` clears outdated flag. `pauseForSave()` sets pause flag. `resumeAfterSave()` clears pause after ~200ms delay. Tests that call `watch(url:)` are avoided because DispatchSource teardown races with test process exit.
+**FileWatcherTests** (`mkdnTests/Unit/Core/FileWatcherTests.swift`):
+State transitions cover watch, acknowledge, pause, and delayed resume. Integration cases write, atomically replace, delete, and recreate the watched file; verify that sibling changes are ignored; and exercise repeated start/stop teardown. Stream invalidation drains the callback queue before its context is released, preventing an in-flight callback race.
 
 **LinkNavigationHandlerTests** (`mkdnTests/Unit/Core/LinkNavigationHandlerTests.swift`, 14 tests):
 Classification: http/https/mailto/tel/unknown schemes as external; relative `.md`/`.markdown` paths as local markdown; `.txt`/`.pdf` as other local file; `file://` scheme with `.md` extension as local markdown. Resolution: parent directory traversal, dot-slash prefix, nil document URL fallback, anchor-only links. Edge cases: deeply nested paths, multiple parent traversals.

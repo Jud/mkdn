@@ -79,8 +79,7 @@ gh auth status > /dev/null 2>&1 || error "gh CLI is not authenticated. Run: gh a
 
 cd "${PROJECT_ROOT}"
 
-git diff --quiet || error "Working tree has unstaged changes. Commit or stash them first."
-git diff --cached --quiet || error "Working tree has staged but uncommitted changes. Commit or stash them first."
+[ -z "$(git status --porcelain)" ] || error "Working tree is not clean. Commit, stash, or remove untracked files first."
 
 TAG=$(git describe --tags --exact-match HEAD 2>/dev/null) || error "Current commit has no tag. Create one with: git tag v1.0.0"
 [[ "${TAG}" == v* ]] || error "Tag '${TAG}' does not match v* pattern. Use semantic version tags like v1.0.0"
@@ -93,6 +92,9 @@ echo "  Version: ${VERSION} (from tag ${TAG})"
 echo "  gh CLI: authenticated"
 echo "  Working tree: clean"
 echo "  Tag: ${TAG}"
+
+info "Running tests"
+swift test
 
 # ---------------------------------------------------------------------------
 # Phase 2: Version injection

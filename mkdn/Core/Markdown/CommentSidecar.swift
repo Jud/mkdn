@@ -1,7 +1,9 @@
 import Foundation
 
 /// The persisted body + re-anchoring metadata for each comment, stored in a
-/// single HTML-comment block at the end of the document:
+/// single HTML-comment block. Ordinary documents keep it at EOF; Autobahn
+/// backlogs keep it immediately before the first lane so card moves cannot
+/// carry document metadata with the final card:
 ///
 /// ```
 /// <!--mkdn-comments
@@ -17,6 +19,17 @@ import Foundation
 /// comment content; the cost is nil and the portability is worth it. Agents
 /// read comments by grepping `mkdn-comments`.
 enum CommentSidecar {
+    enum Placement: Equatable {
+        case trailing
+        case beforeHeading
+    }
+
+    struct Decoded {
+        let entries: [Entry]
+        let blockRange: Range<String.Index>
+        let placement: Placement
+    }
+
     /// One message in a comment's thread. A nil `author` is the document owner
     /// (rendered as "You"); agents replying through `mkdn comments reply` must
     /// supply a name.
@@ -137,11 +150,10 @@ enum CommentSidecar {
         let wrapper = Wrapper(v: currentVersion, comments: entries)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        let json: String
-        if let data = try? encoder.encode(wrapper), let text = String(data: data, encoding: .utf8) {
-            json = escape(text)
+        let json: String = if let data = try? encoder.encode(wrapper), let text = String(data: data, encoding: .utf8) {
+            escape(text)
         } else {
-            json = "{\"v\":\(currentVersion),\"comments\":[]}"
+            "{\"v\":\(currentVersion),\"comments\":[]}"
         }
         return "\(blockOpen)\n\(json)\n\(blockClose)"
     }
@@ -150,15 +162,12 @@ enum CommentSidecar {
     /// and the block's raw range (so the parser can strip it). Returns nil when
     /// there is no block or its JSON is unreadable.
     ///
-    /// The sidecar is always appended at the end of the document, so we match the
-    /// LAST `<!--mkdn-comments` — earlier prose or code that merely mentions the
-    /// marker can't shadow the real trailing block.
-    static func decode(from raw: String) -> (entries: [Entry], blockRange: Range<String.Index>)? {
+    /// Match the last valid marker so prose or code that merely mentions the
+    /// marker cannot shadow the real metadata block.
+    static func decode(from raw: String) -> Decoded? {
         // Scan marker candidates from last to first and return the first that is a
-        // real sidecar: trailing metadata after its close AND decodable JSON. This
-        // skips a shadow marker the user wrote inside a trailing HTML comment
-        // (e.g. docs mentioning `<!--mkdn-comments`), which would otherwise hide
-        // the genuine trailing block.
+        // real sidecar: decodable JSON in a supported location. This skips a
+        // shadow marker the user wrote in prose or a code example.
         var searchEnd = raw.endIndex
         while let openRange = raw.range(of: blockOpen, options: .backwards, range: raw.startIndex ..< searchEnd) {
             searchEnd = openRange.lowerBound // next iteration considers earlier candidates
@@ -167,11 +176,15 @@ enum CommentSidecar {
             guard let closeRange = raw.range(of: blockClose, range: openRange.upperBound ..< raw.endIndex) else {
                 continue
             }
-            // The sidecar is appended metadata: accept it only when nothing but
-            // trailing metadata (whitespace and the user's own HTML comments, e.g.
-            // a license or to-do note) follows its close. A `<!--mkdn-comments…-->`
-            // embedded in prose or a code fence is left as ordinary content.
-            guard isTrailingMetadata(raw[closeRange.upperBound...]) else { continue }
+            let tail = raw[closeRange.upperBound...]
+            let placement: Placement
+            if isTrailingMetadata(tail) {
+                placement = .trailing
+            } else if isImmediatelyBeforeLevelTwoHeading(tail) {
+                placement = .beforeHeading
+            } else {
+                continue
+            }
             // The extracted text still holds the `>`/`-` escapes; JSONDecoder
             // restores them to `>`/`-` natively, so no inverse step is needed.
             let jsonText = String(raw[openRange.upperBound ..< closeRange.lowerBound])
@@ -180,7 +193,11 @@ enum CommentSidecar {
             else {
                 continue
             }
-            return (wrapper.comments, openRange.lowerBound ..< closeRange.upperBound)
+            return Decoded(
+                entries: wrapper.comments,
+                blockRange: openRange.lowerBound ..< closeRange.upperBound,
+                placement: placement
+            )
         }
         return nil
     }
@@ -198,6 +215,69 @@ enum CommentSidecar {
             guard rest.hasPrefix("<!--"), let close = rest.range(of: "-->") else { return false }
             rest = rest[close.upperBound...]
         }
+    }
+
+    private static func isImmediatelyBeforeLevelTwoHeading(_ tail: Substring) -> Bool {
+        tail.drop(while: \.isWhitespace).hasPrefix("## ")
+    }
+
+    /// Move an existing sidecar immediately before an exact level-two heading.
+    /// Used by Autobahn backlogs to keep comments in-file but outside every card.
+    static func moveBeforeHeading(_ heading: String, in raw: String) -> String {
+        guard let decoded = decode(from: raw) else { return raw }
+        var document = removingBlock(from: raw, decoded: decoded)
+        guard let insertionIndex = levelTwoHeadingStart(heading, in: document) else {
+            return raw
+        }
+
+        let before = document[..<insertionIndex]
+        let prefix = if before.isEmpty || before.hasSuffix("\n\n") {
+            ""
+        } else if before.hasSuffix("\n") {
+            "\n"
+        } else {
+            "\n\n"
+        }
+        document.insert(
+            contentsOf: prefix + encode(decoded.entries) + "\n\n",
+            at: insertionIndex
+        )
+        return document
+    }
+
+    static func removingBlock(from raw: String, decoded: Decoded) -> String {
+        var removalRange = decoded.blockRange
+        while removalRange.lowerBound > raw.startIndex {
+            let previous = raw.index(before: removalRange.lowerBound)
+            guard raw[previous].isNewline else { break }
+            removalRange = previous ..< removalRange.upperBound
+        }
+        while removalRange.upperBound < raw.endIndex,
+              raw[removalRange.upperBound].isNewline
+        {
+            removalRange = removalRange.lowerBound ..< raw.index(after: removalRange.upperBound)
+        }
+        var document = raw
+        document.removeSubrange(removalRange)
+        if !document.isEmpty {
+            document.insert(
+                contentsOf: removalRange.upperBound < raw.endIndex ? "\n\n" : "\n",
+                at: removalRange.lowerBound
+            )
+        }
+        return document
+    }
+
+    private static func levelTwoHeadingStart(_ heading: String, in raw: String) -> String.Index? {
+        var lineStart = raw.startIndex
+        while lineStart < raw.endIndex {
+            let newline = raw[lineStart...].firstIndex(of: "\n") ?? raw.endIndex
+            let line = raw[lineStart ..< newline].trimmingCharacters(in: .whitespacesAndNewlines)
+            if line == "## \(heading)" { return lineStart }
+            guard newline < raw.endIndex else { break }
+            lineStart = raw.index(after: newline)
+        }
+        return nil
     }
 
     // MARK: - Authoring
@@ -232,7 +312,9 @@ enum CommentSidecar {
     static func upsert(_ entry: Entry, into raw: String) -> String {
         guard let decoded = decode(from: raw) else {
             var trimmed = raw
-            while let last = trimmed.last, last.isNewline { trimmed.removeLast() }
+            while let last = trimmed.last, last.isNewline {
+                trimmed.removeLast()
+            }
             let separator = trimmed.isEmpty ? "" : "\n\n"
             return trimmed + separator + encode([entry]) + "\n"
         }
@@ -271,11 +353,7 @@ enum CommentSidecar {
         guard entries.count != decoded.entries.count else { return raw }
         var result = raw
         guard !entries.isEmpty else {
-            result.removeSubrange(decoded.blockRange)
-            // Trim only trailing newlines (the separator), never spaces (a hard break).
-            while let last = result.last, last.isNewline { result.removeLast() }
-            if !result.isEmpty { result.append("\n") }
-            return result
+            return removingBlock(from: raw, decoded: decoded)
         }
         result.replaceSubrange(decoded.blockRange, with: encode(entries))
         return result

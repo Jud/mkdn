@@ -35,6 +35,21 @@ mkdn comments reply file.md k7 "done" --author agent
 mkdn comments wait file.md            # block until new comments appear
 ```
 
+## Autobahn backlogs
+
+Open a schema-valid `BACKLOG.md` and mkdn presents it as a quiet, native board.
+The Markdown remains the source of truth: drag cards between lanes, reorder
+pinned cards, edit a focused card with `E`, add cards with `N`, and add pins with
+`P`. The first pin becomes the board's banner; the rest sit above the lanes.
+Card detail uses the same rich Markdown reader as an ordinary document, including
+tags and comments.
+
+An Autobahn server is optional. If one is already running on the configured
+port, mkdn shows its connection status, but mkdn never starts or manages the
+server. External edits to the backlog are detected automatically, and an open
+draft can either load the latest text or keep its local version when the same
+card changed elsewhere.
+
 ## What it renders
 
 Everything agents produce:
@@ -49,7 +64,7 @@ Everything agents produce:
 
 ![the comment rail in Solarized Dark: highlighted spans in a document, each with an anchored card, one holding a threaded reply from an agent](docs/images/comments-dark.png)
 
-select text — a word, inline code, mid-sentence — and comment on it. the comment lives in a sidecar block at the end of the `.md` file, so it survives in git, passes invisibly through other renderers, and re-finds its text by what it says, not where it sits. edit the prose around a comment in another editor and it re-anchors; if its text is gone, it collects in a detached footer instead of vanishing.
+select text — a word, inline code, mid-sentence — and comment on it. the comment lives in an invisible sidecar block in the `.md` file, so it survives in git, passes invisibly through other renderers, and re-finds its text by what it says, not where it sits. ordinary documents keep the block at the end; Autobahn backlogs keep it just before the first lane so moving the final card cannot carry document metadata with it. edit the prose around a comment in another editor and it re-anchors; if its text is gone, it collects in a detached footer instead of vanishing.
 
 - comment rail (Cmd+Shift+C) — cards beside the text they annotate, following the scroll; a header toggle springs them into a compact stack and back
 - reply threads — replies nest under comments; agent replies via `mkdn comments reply` carry their author name
@@ -70,7 +85,7 @@ format reference: [docs/features/markdown-comments/comment-format.md](docs/featu
 - VoiceOver-ready — custom rotors for headings, links, and comments; labeled table semantics
 - Side-by-side editor with live preview
 - Zoom (Cmd+/-, persists across sessions)
-- File watching — kernel-level DispatchSource, breathing orb on change
+- File watching — path-based FSEvents that survives atomic-save inode replacement, breathing orb on change
 - Chrome-less window — no title bar, no traffic lights
 - Directory browsing with sidebar (Cmd+Shift+L to toggle)
 - Print (Cmd+P)
@@ -104,22 +119,24 @@ format reference: [docs/features/markdown-comments/comment-format.md](docs/featu
 
 ## Architecture
 
-Two-target SPM layout: `mkdnLib` (library) and `mkdn` (thin executable entry point). Feature-Based MVVM. Tests use `@testable import mkdnLib` — 844 tests across 89 suites.
+Two-target SPM layout: `mkdnLib` (library) and `mkdn` (thin executable entry point). Feature-Based MVVM. Tests use Swift Testing with `@testable import mkdnLib`.
 
 ```
 mkdn/
   App/                  Entry point, AppSettings, commands
   Features/
+    Autobahn/           Backlog board, focused card reader/editor
     Viewer/             Markdown preview (TextKit 2 rendering)
     Editor/             Side-by-side editing
     Sidebar/            Directory browsing
     Outline/            Document outline navigator + breadcrumbs
   Core/
+    Autobahn/           Config, schema parsing, source-preserving mutations
     Markdown/           swift-markdown parsing + NSAttributedString, comments
     Mermaid/            WKWebView + mermaid.js diagram rendering
     Highlighting/       Tree-sitter syntax highlighting
     Math/               LaTeX math rendering
-    FileWatcher/        Kernel-level file change detection
+    FileWatcher/        Path-based FSEvents file change detection
     DirectoryScanner/   Recursive Markdown file discovery
     DirectoryWatcher/   Directory-level change monitoring
     Git/                Git status for the sidebar

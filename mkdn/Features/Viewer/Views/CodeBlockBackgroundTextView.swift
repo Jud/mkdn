@@ -75,7 +75,9 @@
             let rect: CGRect
             let ids: [String]
             let range: NSRange
-            var count: Int { ids.count }
+            var count: Int {
+                ids.count
+            }
         }
 
         var cachedCommentOverlapBadges: [OverlapBadge] = []
@@ -130,6 +132,15 @@
         /// The rendered anchor tape, for capturing a selector when authoring a comment.
         var anchorTape: AnchorTape?
         weak var documentState: DocumentState?
+        /// The owning comment store; embedded readers can use separate navigation state.
+        weak var commentStore: DocumentState?
+        var resolvedCommentStore: DocumentState? {
+            commentStore ?? documentState
+        }
+
+        /// Converts a fragment-local selector into the owning document's anchor
+        /// space. nil for an ordinary full-document preview.
+        var commentSelectorTransform: ((CommentSelector) -> CommentSelector?)?
         var commentTheme: AppTheme?
         /// The currently presented comment overlay (read popover or add input), a
         /// hosted subview rather than an NSPopover so the whole box pops with the
@@ -515,7 +526,7 @@
         /// Character edits are what change the block list; attribute-only edits
         /// (attachment height resolution) leave ranges and colors intact and are
         /// handled by ``invalidateCodeBlockRects()`` at their call sites.
-        nonisolated(unsafe) private var storageEditObserver: NSObjectProtocol?
+        private nonisolated(unsafe) var storageEditObserver: NSObjectProtocol?
 
         func observeTextStorageEdits() {
             guard storageEditObserver == nil, let textStorage else { return }
@@ -620,15 +631,14 @@
         /// again adds another comment on the same span.
         override func paste(_ sender: Any?) {
             guard let selection = commentableSelection(),
-                  let tape = anchorTape,
-                  let selector = CommentSelectorCapture.capture(builderRange: selection, in: tape),
-                  let documentState,
+                  let selector = commentSelector(for: selection),
+                  let store = resolvedCommentStore,
                   let body = pasteboardCommentBody()
             else {
                 super.paste(sender)
                 return
             }
-            pendingRevealCommentID = documentState.addComment(selector, body: body)
+            pendingRevealCommentID = store.addComment(selector, body: body)
         }
 
         /// Plain text of a table overlay's selection, when a table owns the

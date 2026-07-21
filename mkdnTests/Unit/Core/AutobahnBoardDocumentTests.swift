@@ -91,6 +91,66 @@ struct AutobahnBoardDocumentTests {
         }
     }
 
+    @Test("pinned cards can be edited and created without changing lane cards")
+    func editsAndCreatesPinnedCards() throws {
+        let board = AutobahnBoardDocument(source: backlog)
+        let original = try #require(board.pinnedNotes.first?.markdown)
+        let edited = try board.replacingPinnedNote(
+            at: 0,
+            with: original.replacingOccurrences(
+                of: "Sprint note",
+                with: "Launch focus"
+            )
+        )
+        let withNewPin = try AutobahnBoardDocument(source: edited).addingPinnedNote(
+            rawMarkdown: """
+            ## Decision
+
+            Keep the board document-first.
+            """
+        )
+        let reparsed = AutobahnBoardDocument(source: withNewPin)
+        let pinRange = try #require(withNewPin.range(of: "## Decision"))
+        let firstCardRange = try #require(withNewPin.range(of: "## RAMS-009"))
+
+        #expect(reparsed.pinnedNotes.map(\.title) == ["Launch focus", "Decision"])
+        #expect(reparsed.cards.map(\.id).contains("TASK-010"))
+        #expect(pinRange.lowerBound < firstCardRange.lowerBound)
+    }
+
+    @Test("a pinned card cannot become a lane or regular card")
+    func validatesPinnedCardShape() throws {
+        let board = AutobahnBoardDocument(source: backlog)
+
+        #expect(throws: AutobahnBoardError.invalidPinnedNoteMarkdown) {
+            try board.replacingPinnedNote(at: 0, with: "## Next\n")
+        }
+        #expect(throws: AutobahnBoardError.invalidPinnedNoteMarkdown) {
+            try board.addingPinnedNote(rawMarkdown: "## TASK-999 · Not a pin\n")
+        }
+    }
+
+    @Test("pinned cards reorder in source and the first pin becomes the banner")
+    func reordersPinnedCards() throws {
+        let first = try AutobahnBoardDocument(source: backlog).addingPinnedNote(
+            rawMarkdown: "## Decision\n\nKeep Markdown primary."
+        )
+        let second = try AutobahnBoardDocument(source: first).addingPinnedNote(
+            rawMarkdown: "## Launch note\n\nShip the quiet version."
+        )
+        let reordered = try AutobahnBoardDocument(source: second)
+            .movingPinnedNote(from: 2, to: 0)
+        let board = AutobahnBoardDocument(source: reordered)
+        let launchRange = try #require(reordered.range(of: "## Launch note"))
+        let sprintRange = try #require(reordered.range(of: "## Sprint note"))
+        let firstCardRange = try #require(reordered.range(of: "## RAMS-009"))
+
+        #expect(board.pinnedNotes.map(\.title) == ["Launch note", "Sprint note", "Decision"])
+        #expect(launchRange.lowerBound < sprintRange.lowerBound)
+        #expect(sprintRange.lowerBound < firstCardRange.lowerBound)
+        #expect(board.cards.map(\.id).contains("TASK-010"))
+    }
+
     @Test("moving a card preserves its source bytes and supports precise placement")
     func movesCard() throws {
         let board = AutobahnBoardDocument(source: backlog)
@@ -155,6 +215,59 @@ struct AutobahnBoardDocumentTests {
 
         #expect(!board.source.contains(draft.id))
         #expect(reparsed.cards.first { $0.id == draft.id }?.title == "A deliberate title")
+    }
+
+    @Test("card mutations preserve the trailing comment sidecar")
+    func preservesCommentSidecar() throws {
+        let comment = CommentSidecar.Entry(
+            id: "note1",
+            body: "Keep this attached.",
+            quote: "retired experiment",
+            prefix: "task-008 ",
+            suffix: " status",
+            start: 10,
+            end: 28,
+            norm: AnchorTape.normalizationVersion
+        )
+        let source = CommentSidecar.upsert(comment, into: backlog)
+        let board = AutobahnBoardDocument(source: source)
+        let lastCard = try #require(board.rawMarkdown(forCardID: "TASK-008"))
+
+        #expect(!lastCard.contains(CommentSidecar.blockOpen))
+
+        let edited = try board.replacingCard(
+            id: "TASK-008",
+            with: lastCard.replacingOccurrences(of: "Retired experiment", with: "Archived experiment")
+        )
+        let added = try AutobahnBoardDocument(source: edited).addingCard(toLane: "Later").source
+        let decoded = try #require(CommentSidecar.decode(from: added))
+        let editedTitle = try #require(added.range(of: "Archived experiment"))
+        let reparsedLastCard = try #require(
+            AutobahnBoardDocument(source: added).rawMarkdown(forCardID: "TASK-008")
+        )
+
+        #expect(decoded.entries == [comment])
+        #expect(editedTitle.lowerBound < decoded.blockRange.lowerBound)
+        #expect(!reparsedLastCard.contains(CommentSidecar.blockOpen))
+    }
+
+    @Test("card mutations leave preamble comments outside every card")
+    func preservesPreambleCommentSidecar() throws {
+        let comment = CommentSidecar.Entry(id: "note1", body: "Keep this attached.")
+        let trailing = CommentSidecar.upsert(comment, into: backlog)
+        let source = CommentSidecar.moveBeforeHeading("Now", in: trailing)
+        let board = AutobahnBoardDocument(source: source)
+        let moved = try board.movingCard(id: "TASK-010", toLane: "Later")
+        let decoded = try #require(CommentSidecar.decode(from: moved))
+        let marker = try #require(moved.range(of: CommentSidecar.blockOpen))
+        let firstLane = try #require(moved.range(of: "## Now"))
+
+        #expect(decoded.placement == .beforeHeading)
+        #expect(decoded.entries == [comment])
+        #expect(marker.lowerBound < firstLane.lowerBound)
+        #expect(!AutobahnBoardDocument(source: moved).cards.contains {
+            $0.markdownBody.contains(CommentSidecar.blockOpen)
+        })
     }
 
     @Test("loads partial configuration next to the backlog")

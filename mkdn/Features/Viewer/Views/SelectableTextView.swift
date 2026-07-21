@@ -35,6 +35,11 @@
         let resolvedComments: ResolvedComments?
         /// The rendered anchor tape, for capturing a selector when authoring.
         let anchorTape: AnchorTape?
+        /// Comment store, which can differ from `documentState` in an embedded reader.
+        let commentStore: DocumentState
+        /// Maps a selector captured in an embedded fragment into the owning
+        /// document's normalized anchor space.
+        let commentSelectorTransform: ((CommentSelector) -> CommentSelector?)?
         /// Bumped by the preview when only comments changed; swaps the resolved
         /// index and redraws — no storage edit, so the viewport never jumps.
         let commentRevision: Int
@@ -143,6 +148,8 @@
             textView.resolvedComments = resolvedComments
             textView.anchorTape = anchorTape
             textView.documentState = documentState
+            textView.commentStore = commentStore
+            textView.commentSelectorTransform = commentSelectorTransform
             textView.commentTheme = theme
 
             textView.documentHeightModel = documentHeightModel
@@ -193,6 +200,8 @@
             textView.resolvedComments = resolvedComments
             textView.anchorTape = anchorTape
             textView.documentState = documentState
+            textView.commentStore = commentStore
+            textView.commentSelectorTransform = commentSelectorTransform
             textView.commentTheme = theme
 
             // A complete session whose publish is still pending (the print
@@ -602,7 +611,9 @@
         weak var overlayCoordinator: OverlayCoordinator?
         private var liveResizeBoundsOrigin: NSPoint?
 
-        override var preservesContentDuringLiveResize: Bool { true }
+        override var preservesContentDuringLiveResize: Bool {
+            true
+        }
 
         override func viewWillStartLiveResize() {
             super.viewWillStartLiveResize()

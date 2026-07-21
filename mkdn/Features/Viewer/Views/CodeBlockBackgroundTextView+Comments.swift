@@ -54,7 +54,7 @@
                 model: model,
                 comments: comments,
                 theme: theme,
-                documentState: documentState,
+                documentState: resolvedCommentStore,
                 onClose: { [weak self] in self?.dismissCommentOverlay() },
                 onEdited: { [weak self] in self?.keepCommentOverlayThroughRebuild = true },
                 onHover: { [weak self] id in self?.setHoveredComment(id) },
@@ -172,6 +172,22 @@
             return selection
         }
 
+        /// Capture the selection in this view's tape, then map it into the
+        /// owning document when this is an embedded fragment (such as a focused
+        /// Autobahn card).
+        func commentSelector(for selection: NSRange) -> CommentSelector? {
+            guard let tape = anchorTape,
+                  let selector = CommentSelectorCapture.capture(
+                      builderRange: selection,
+                      in: tape
+                  )
+            else {
+                return nil
+            }
+            guard let commentSelectorTransform else { return selector }
+            return commentSelectorTransform(selector)
+        }
+
         /// Open the box for a comment just added by paste, once the repaint (or
         /// the Find-open full rebuild) has resolved it against the rendered text.
         /// One-shot; a no-op when nothing is pending or the comment didn't resolve.
@@ -202,7 +218,10 @@
             guard let textStorage else { return false }
             var found = false
             textStorage.enumerateAttribute(.attachment, in: range, options: []) { value, _, stop in
-                if value != nil { found = true; stop.pointee = true }
+                if value != nil {
+                    found = true
+                    stop.pointee = true
+                }
             }
             return found
         }
@@ -212,10 +231,9 @@
         /// the sidecar via DocumentState — no inline markers.
         @objc func addCommentToSelection(_: Any?) {
             guard let selection = commentableSelection(),
-                  let tape = anchorTape,
-                  let selector = CommentSelectorCapture.capture(builderRange: selection, in: tape),
+                  let selector = commentSelector(for: selection),
                   let theme = commentTheme,
-                  let documentState,
+                  let commentStore = resolvedCommentStore,
                   let rect = boundingRect(forCharacterRange: selection)
             else {
                 return
@@ -224,8 +242,8 @@
             presentCommentOverlay(near: rect, model: model, focusesEditor: true, content: CommentInputView(
                 model: model,
                 theme: theme,
-                documentState: documentState,
-                addComment: { body in documentState.addComment(selector, body: body) },
+                documentState: commentStore,
+                addComment: { body in commentStore.addComment(selector, body: body) },
                 onClose: { [weak self] in self?.dismissCommentOverlay() },
                 onAdded: { [weak self] id in
                     // The box morphs in place to show the new comment; keep it
@@ -490,15 +508,15 @@
             commentOverlayLeading = nil
             commentOverlayTop = nil
             commentOverlayDragBase = nil
-            NSAnimationContext.runAnimationGroup({ context in
+            NSAnimationContext.runAnimationGroup { context in
                 context.duration = CommentBoxMetrics.fadeDuration
                 host.animator().alphaValue = 0
-            }, completionHandler: {
+            } completionHandler: {
                 // The completion fires on the main thread (AppKit animation), but
                 // its closure is nonisolated — assert the main actor to call the
                 // @MainActor removeFromSuperview() without hopping.
                 MainActor.assumeIsolated { host.removeFromSuperview() }
-            })
+            }
         }
 
         /// Place the box just below the comment (flipping above when it would fall
@@ -534,7 +552,10 @@
             ) { [weak self] event in
                 guard let self, let overlay = commentOverlay else { return event }
                 if event.type == .keyDown {
-                    if event.keyCode == 53 { dismissCommentOverlay() } // Escape
+                    if event.keyCode == 53 {
+                        dismissCommentOverlay()
+                        return nil
+                    }
                     return event
                 }
                 // Inside the visible box (not the transparent shadow padding):
@@ -564,7 +585,9 @@
     final class CommentBadgeOverlayView: NSView {
         weak var textView: CodeBlockBackgroundTextView?
 
-        override var isFlipped: Bool { true }
+        override var isFlipped: Bool {
+            true
+        }
 
         /// Capture clicks only on a badge (so it opens the comments); elsewhere is
         /// click-through to the text.
@@ -604,10 +627,14 @@
             layer?.masksToBounds = false
         }
 
-        override var isOpaque: Bool { false }
+        override var isOpaque: Bool {
+            false
+        }
 
         @available(*, unavailable)
-        @MainActor @objc dynamic required init?(coder _: NSCoder) { fatalError("init(coder:) unavailable") }
+        @MainActor @objc dynamic required init?(coder _: NSCoder) {
+            fatalError("init(coder:) unavailable")
+        }
 
         override func hitTest(_ point: NSPoint) -> NSView? {
             let box = bounds.insetBy(

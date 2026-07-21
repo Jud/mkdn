@@ -12,11 +12,20 @@ public struct AutobahnBoardDocument {
     public let isValid: Bool
 
     private let cardRanges: [String: Range<String.Index>]
+    private let pinnedNoteRanges: [Range<String.Index>]
     private let laneSectionEnds: [String: String.Index]
 
     public init(source: String, configuration: AutobahnConfiguration = .defaults) {
         self.source = source
         self.configuration = configuration
+
+        // Comments are document metadata, not part of the final card. Keep the
+        // trailing sidecar outside every card range so focused edits, moves, and
+        // insertions preserve it at EOF.
+        let commentSidecar = CommentSidecar.decode(from: source)
+        let contentEnd = commentSidecar?.placement == .trailing
+            ? commentSidecar?.blockRange.lowerBound ?? source.endIndex
+            : source.endIndex
 
         let lines = Self.sourceLines(in: source)
         let headings = lines.enumerated().compactMap { offset, line -> ParsedHeading? in
@@ -32,13 +41,14 @@ public struct AutobahnBoardDocument {
         var parsedCards: [AutobahnCard] = []
         var notes: [AutobahnPinnedNote] = []
         var ranges: [String: Range<String.Index>] = [:]
+        var noteRanges: [Range<String.Index>] = []
         var duplicateCardID = false
 
         for (headingOffset, heading) in headings.enumerated() {
             let line = lines[heading.lineIndex]
             let rangeEnd = headingOffset + 1 < headings.count
                 ? lines[headings[headingOffset + 1].lineIndex].fullRange.lowerBound
-                : source.endIndex
+                : contentEnd
             let blockRange = line.fullRange.lowerBound ..< rangeEnd
 
             if let lane = canonicalLaneNames[heading.title.lowercased()] {
@@ -77,6 +87,7 @@ public struct AutobahnBoardDocument {
 
             if currentLane?.lowercased() == configuration.lanes.first?.lowercased() {
                 let rawBlock = String(source[blockRange])
+                noteRanges.append(blockRange)
                 notes.append(
                     AutobahnPinnedNote(
                         title: heading.title,
@@ -98,10 +109,11 @@ public struct AutobahnBoardDocument {
         }
         pinnedNotes = notes
         cardRanges = ranges
+        pinnedNoteRanges = noteRanges
         laneSectionEnds = Self.laneSectionEnds(
-            in: source,
             lines: lines,
-            configuration: configuration
+            configuration: configuration,
+            contentEnd: contentEnd
         )
         isValid = !configuration.lanes.isEmpty
             && configuration.lanes.allSatisfy { foundLaneNames.contains($0.lowercased()) }
@@ -117,20 +129,108 @@ public struct AutobahnBoardDocument {
         return String(source[range])
     }
 
+    /// Replaces one pinned note in the first lane. The note heading may change,
+    /// but the replacement must remain a single non-lane, non-card `##` block
+    /// so it cannot silently change the board schema.
+    public func replacingPinnedNote(at index: Int, with rawMarkdown: String) throws -> String {
+        guard isValid else { throw AutobahnBoardError.invalidBoard }
+        guard pinnedNoteRanges.indices.contains(index) else {
+            throw AutobahnBoardError.pinnedNoteNotFound
+        }
+        try validatePinnedNote(rawMarkdown)
+
+        var updated = source
+        let range = pinnedNoteRanges[index]
+        let replacement = Self.normalizedBlock(rawMarkdown, atEnd: range.upperBound == source.endIndex)
+        updated.replaceSubrange(range, with: replacement)
+        return updated
+    }
+
+    /// A unique, lightweight source draft for a new pinned card. It is not
+    /// inserted until the focused editor saves it.
+    public func newPinnedNoteMarkdown() -> String {
+        let existing = Set(pinnedNotes.map { $0.title.lowercased() })
+        var suffix = 1
+        var title = "Pinned note"
+        while existing.contains(title.lowercased()) {
+            suffix += 1
+            title = "Pinned note \(suffix)"
+        }
+        return """
+        ## \(title)
+
+        What should stay visible above the board?
+        """
+    }
+
+    /// Inserts a new pinned card before the first lane card, keeping pins at the
+    /// quiet top edge of the backlog source.
+    public func addingPinnedNote(rawMarkdown: String) throws -> String {
+        guard isValid else { throw AutobahnBoardError.invalidBoard }
+        try validatePinnedNote(rawMarkdown)
+        guard let insertionIndex = pinnedInsertionIndex else {
+            throw AutobahnBoardError.invalidBoard
+        }
+        return Self.inserting(block: rawMarkdown, into: source, at: insertionIndex)
+    }
+
+    /// Reorders every pinned card at the top of the first lane. Its position is
+    /// presentation: index zero is the board banner and later pins are cards.
+    public func movingPinnedNote(from sourceIndex: Int, to destinationIndex: Int) throws -> String {
+        guard isValid else { throw AutobahnBoardError.invalidBoard }
+        guard pinnedNoteRanges.indices.contains(sourceIndex),
+              pinnedNoteRanges.indices.contains(destinationIndex)
+        else {
+            throw AutobahnBoardError.pinnedNoteNotFound
+        }
+        guard sourceIndex != destinationIndex else { return source }
+
+        var reorderedBlocks = pinnedNoteRanges.map { String(source[$0]) }
+        let movedBlock = reorderedBlocks.remove(at: sourceIndex)
+        reorderedBlocks.insert(movedBlock, at: destinationIndex)
+
+        var withoutPins = source
+        for range in pinnedNoteRanges.reversed() {
+            withoutPins.removeSubrange(range)
+        }
+
+        let reparsed = AutobahnBoardDocument(
+            source: withoutPins,
+            configuration: configuration
+        )
+        guard let insertionIndex = reparsed.pinnedInsertionIndex else {
+            throw AutobahnBoardError.invalidBoard
+        }
+        let reorderedMarkdown = reorderedBlocks
+            .map { $0.trimmingCharacters(in: .newlines) }
+            .joined(separator: "\n\n")
+        return Self.inserting(
+            block: reorderedMarkdown,
+            into: withoutPins,
+            at: insertionIndex
+        )
+    }
+
+    private func validatePinnedNote(_ rawMarkdown: String) throws {
+        let headings = Self.sourceLines(in: rawMarkdown).compactMap { line in
+            Self.levelTwoTitle(in: line.text)
+        }
+        guard headings.count == 1, let heading = headings.first,
+              !configuration.lanes.contains(where: {
+                  $0.caseInsensitiveCompare(heading) == .orderedSame
+              }),
+              Self.cardHeading(from: heading) == nil
+        else {
+            throw AutobahnBoardError.invalidPinnedNoteMarkdown
+        }
+    }
+
     /// Replaces exactly one card block after confirming its identity did not change.
     public func replacingCard(id: String, with rawMarkdown: String) throws -> String {
         guard isValid else { throw AutobahnBoardError.invalidBoard }
         guard let range = cardRanges[id] else { throw AutobahnBoardError.cardNotFound(id) }
 
-        let headings = Self.sourceLines(in: rawMarkdown).compactMap { line in
-            Self.levelTwoTitle(in: line.text)
-        }
-        guard headings.count == 1,
-              let replacementHeading = headings.first,
-              let parsed = Self.cardHeading(from: replacementHeading)
-        else {
-            throw AutobahnBoardError.invalidCardMarkdown
-        }
+        let parsed = try Self.singleCardHeading(in: rawMarkdown)
         guard parsed.id == id else { throw AutobahnBoardError.cardIDChanged }
 
         var updated = source
@@ -185,17 +285,8 @@ public struct AutobahnBoardDocument {
 
     /// Adds Autobahn's lightweight card template to a writable lane.
     public func addingCard(toLane lane: String) throws -> AutobahnCardCreation {
-        guard isValid else { throw AutobahnBoardError.invalidBoard }
-        guard let canonicalLane = configuration.lanes.first(where: {
-            $0.caseInsensitiveCompare(lane) == .orderedSame
-        }), let insertionIndex = laneSectionEnds[canonicalLane.lowercased()]
-        else {
-            throw AutobahnBoardError.laneNotFound(lane)
-        }
-
-        let nextNumber = cards.compactMap { Self.cardNumber($0.id, prefix: configuration.prefix) }
-            .max().map { $0 + 1 } ?? 1
-        let identifier = "\(configuration.prefix)-\(String(format: "%03d", nextNumber))"
+        let insertionIndex = try cardInsertionIndex(for: lane)
+        let identifier = nextCardIdentifier
         let block = """
         ## \(identifier) · Untitled card
 
@@ -221,20 +312,9 @@ public struct AutobahnBoardDocument {
 
     /// Inserts an edited new-card draft, retaining the ID minted by the current board.
     public func addingCard(rawMarkdown: String, toLane lane: String) throws -> AutobahnCardCreation {
-        let draft = try addingCard(toLane: lane)
-        let headings = Self.sourceLines(in: rawMarkdown).compactMap { line in
-            Self.levelTwoTitle(in: line.text)
-        }
-        guard headings.count == 1,
-              let heading = headings.first,
-              let parsed = Self.cardHeading(from: heading)
-        else {
-            throw AutobahnBoardError.invalidCardMarkdown
-        }
-        guard parsed.id == draft.id else { throw AutobahnBoardError.cardIDChanged }
-        guard let insertionIndex = laneSectionEnds[lane.lowercased()] else {
-            throw AutobahnBoardError.laneNotFound(lane)
-        }
+        let insertionIndex = try cardInsertionIndex(for: lane)
+        let parsed = try Self.singleCardHeading(in: rawMarkdown)
+        guard parsed.id == nextCardIdentifier else { throw AutobahnBoardError.cardIDChanged }
         let updated = Self.inserting(block: rawMarkdown, into: source, at: insertionIndex)
         return AutobahnCardCreation(id: parsed.id, source: updated)
     }
@@ -288,6 +368,9 @@ public enum AutobahnBoardError: LocalizedError, Equatable {
     case invalidDropTarget
     case unsavedChanges
     case cardChangedExternally
+    case pinnedNoteNotFound
+    case invalidPinnedNoteMarkdown
+    case pinnedNoteChangedExternally
 
     public var errorDescription: String? {
         switch self {
@@ -300,6 +383,9 @@ public enum AutobahnBoardError: LocalizedError, Equatable {
         case .invalidDropTarget: "That card is not in the destination lane."
         case .unsavedChanges: "Save or discard the open editor changes first."
         case .cardChangedExternally: "This card changed on disk."
+        case .pinnedNoteNotFound: "This pinned card no longer exists."
+        case .invalidPinnedNoteMarkdown: "A pinned card must remain one level-two Markdown block."
+        case .pinnedNoteChangedExternally: "This pinned card changed on disk."
         }
     }
 }
@@ -307,6 +393,36 @@ public enum AutobahnBoardError: LocalizedError, Equatable {
 // MARK: - Parsing
 
 private extension AutobahnBoardDocument {
+    var pinnedInsertionIndex: String.Index? {
+        guard let firstLane = configuration.lanes.first,
+              let laneEnd = laneSectionEnds[firstLane.lowercased()]
+        else {
+            return nil
+        }
+        return cards
+            .filter { $0.sourceLane.caseInsensitiveCompare(firstLane) == .orderedSame }
+            .compactMap { cardRanges[$0.id]?.lowerBound }
+            .min() ?? laneEnd
+    }
+
+    var nextCardIdentifier: String {
+        let nextNumber = cards
+            .compactMap { Self.cardNumber($0.id, prefix: configuration.prefix) }
+            .max().map { $0 + 1 } ?? 1
+        return "\(configuration.prefix)-\(String(format: "%03d", nextNumber))"
+    }
+
+    func cardInsertionIndex(for lane: String) throws -> String.Index {
+        guard isValid else { throw AutobahnBoardError.invalidBoard }
+        guard let canonicalLane = configuration.lanes.first(where: {
+            $0.caseInsensitiveCompare(lane) == .orderedSame
+        }), let insertionIndex = laneSectionEnds[canonicalLane.lowercased()]
+        else {
+            throw AutobahnBoardError.laneNotFound(lane)
+        }
+        return insertionIndex
+    }
+
     struct SourceLine {
         let text: String
         let fullRange: Range<String.Index>
@@ -365,6 +481,17 @@ private extension AutobahnBoardDocument {
             .trimmingCharacters(in: .whitespaces)
         guard !title.isEmpty else { return nil }
         return CardHeading(id: identifier, title: title)
+    }
+
+    static func singleCardHeading(in markdown: String) throws -> CardHeading {
+        let headings = sourceLines(in: markdown).compactMap { levelTwoTitle(in: $0.text) }
+        guard headings.count == 1,
+              let heading = headings.first,
+              let parsed = cardHeading(from: heading)
+        else {
+            throw AutobahnBoardError.invalidCardMarkdown
+        }
+        return parsed
     }
 
     static func field(named name: String, in block: String) -> String? {
@@ -436,9 +563,9 @@ private extension AutobahnBoardDocument {
     }
 
     static func laneSectionEnds(
-        in source: String,
         lines: [SourceLine],
-        configuration: AutobahnConfiguration
+        configuration: AutobahnConfiguration,
+        contentEnd: String.Index
     ) -> [String: String.Index] {
         let laneNames = Set(configuration.lanes.map { $0.lowercased() })
         let laneHeadings = lines.enumerated().compactMap { offset, line -> (Int, String)? in
@@ -450,7 +577,7 @@ private extension AutobahnBoardDocument {
         for (index, heading) in laneHeadings.enumerated() where result[heading.1] == nil {
             let nextStart = index + 1 < laneHeadings.count
                 ? lines[laneHeadings[index + 1].0].fullRange.lowerBound
-                : source.endIndex
+                : contentEnd
             result[heading.1] = nextStart
         }
         return result

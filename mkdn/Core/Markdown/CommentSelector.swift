@@ -45,7 +45,23 @@ extension CommentSidecar.Entry {
         /// (e.g. it lands entirely in excluded/collapsed source).
         static func capture(builderRange: NSRange, in tape: AnchorTape) -> CommentSelector? {
             guard let range = tape.normalizedRange(forBuilder: builderRange) else { return nil }
+            return capture(normalizedRange: range, in: tape)
+        }
+
+        /// Capture directly from a normalized range. Embedded readers use this
+        /// after mapping a fragment-local selection into the owning document's
+        /// tape, so stored position hints and boundary context remain global.
+        static func capture(
+            normalizedRange range: Range<Int>,
+            in tape: AnchorTape
+        ) -> CommentSelector? {
             let ns = tape.text as NSString // swiftlint:disable:this legacy_objc_type
+            guard range.lowerBound >= 0,
+                  range.lowerBound < range.upperBound,
+                  range.upperBound <= ns.length
+            else {
+                return nil
+            }
             let context = CommentSidecar.contextLength
             var prefixStart = max(0, range.lowerBound - context)
             var suffixEnd = min(ns.length, range.upperBound + context)
