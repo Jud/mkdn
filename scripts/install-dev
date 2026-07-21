@@ -20,17 +20,19 @@ swift build
 echo "Installing to ${APP_DIR}..."
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS"
+mkdir -p "$APP_DIR/Contents/Resources"
 
 # Info.plist — patch executable name to match our binary
-cp /Applications/mkdn.app/Contents/Info.plist "$APP_DIR/Contents/"
+cp Resources/Info.plist "$APP_DIR/Contents/"
 plutil -replace CFBundleExecutable -string "$APP_NAME" "$APP_DIR/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "com.mkdn.dev" "$APP_DIR/Contents/Info.plist"
+cp Resources/AppIcon.icns "$APP_DIR/Contents/Resources/"
 
 # Binary
 cp "$BUILD_DIR/mkdn" "$APP_DIR/Contents/MacOS/$APP_NAME"
 
 # Resource bundles
-cp -R "$BUILD_DIR"/*.bundle "$APP_DIR/Contents/MacOS/"
+cp -R "$BUILD_DIR"/*.bundle "$APP_DIR/"
 
 # Fix permissions and clear quarantine
 chmod -R u+rw "$APP_DIR"

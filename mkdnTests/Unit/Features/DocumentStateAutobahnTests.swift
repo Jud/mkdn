@@ -298,9 +298,30 @@ struct DocumentStateAutobahnTests {
         )
         try external.write(to: url, atomically: true, encoding: .utf8)
 
-        #expect(try state.reloadAutobahnBoardFromDiskIfSafe())
+        #expect(state.reloadAutobahnBoardFromDiskIfSafe())
         #expect(state.markdownContent.contains("Changed externally"))
         #expect(!state.hasUnsavedChanges)
+    }
+
+    @Test("board keeps its loaded snapshot through a transient missing file")
+    @MainActor func preservesBoardDuringTransientMissingFile() throws {
+        let (state, url) = try Self.makeState()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        state.switchMode(to: .board)
+        let loaded = state.markdownContent
+        try FileManager.default.removeItem(at: url)
+
+        #expect(!state.reloadAutobahnBoardFromDiskIfSafe())
+        #expect(state.markdownContent == loaded)
+
+        let external = Self.backlog.replacingOccurrences(
+            of: "## TASK-002 · Second card",
+            with: "## TASK-002 · Recreated externally"
+        )
+        try external.write(to: url, atomically: true, encoding: .utf8)
+
+        #expect(state.reloadAutobahnBoardFromDiskIfSafe())
+        #expect(state.markdownContent.contains("Recreated externally"))
     }
 
     @Test("board preserves unsaved document edits instead of auto-reloading")
@@ -312,7 +333,7 @@ struct DocumentStateAutobahnTests {
         try Self.backlog.replacingOccurrences(of: "First card", with: "External card")
             .write(to: url, atomically: true, encoding: .utf8)
 
-        #expect(try !state.reloadAutobahnBoardFromDiskIfSafe())
+        #expect(!state.reloadAutobahnBoardFromDiskIfSafe())
         #expect(state.markdownContent.hasSuffix("local unsaved edit"))
         #expect(!state.markdownContent.contains("External card"))
     }

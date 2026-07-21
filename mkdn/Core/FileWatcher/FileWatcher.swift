@@ -18,6 +18,10 @@
         /// Whether the watched file has changed since last acknowledgment.
         private(set) var isOutdated = false
 
+        /// Advances for every external file event, including events received
+        /// while the watcher is already marked outdated.
+        private(set) var changeGeneration: UInt64 = 0
+
         /// Whether file-change events should be ignored (during app-initiated saves).
         private(set) var isSavePaused = false
 
@@ -122,6 +126,7 @@
                     guard !Task.isCancelled, let self else { break }
                     if !isSavePaused {
                         isOutdated = true
+                        changeGeneration &+= 1
                     }
                 }
             }

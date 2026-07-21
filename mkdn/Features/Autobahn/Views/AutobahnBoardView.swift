@@ -130,23 +130,14 @@
                     selectedCardID = nil
                 }
             }
-            .onChange(of: documentState.isFileOutdated) { _, isOutdated in
-                if isOutdated { reloadExternalBoardChangeIfNeeded() }
+            .onChange(of: documentState.fileChangeGeneration) {
+                reloadExternalBoardChangeIfNeeded()
             }
         }
 
         private var boardSurface: some View {
             VStack(spacing: 0) {
                 boardHeader
-
-                if let operationError {
-                    Text(operationError)
-                        .font(.caption)
-                        .foregroundStyle(colors.danger)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 28)
-                        .padding(.top, 10)
-                }
 
                 GeometryReader { proxy in
                     let availableWidth = max(proxy.size.width - 56, 0)
@@ -429,7 +420,7 @@
                     draftMarkdown: raw
                 )
             } catch {
-                operationError = error.localizedDescription
+                showBoardFailure("Couldn’t create card")
             }
         }
 
@@ -534,7 +525,7 @@
                 )
                 operationError = nil
             } catch {
-                operationError = error.localizedDescription
+                showBoardFailure("Couldn’t move card")
             }
         }
 
@@ -608,8 +599,13 @@
                 )
                 operationError = nil
             } catch {
-                operationError = error.localizedDescription
+                showBoardFailure("Couldn’t reorder pins")
             }
+        }
+
+        private func showBoardFailure(_ message: String) {
+            operationError = nil
+            documentState.modeOverlayLabel = message
         }
 
         private func resolvedPinnedDropPlacement(
@@ -630,11 +626,7 @@
 
         private func reloadExternalBoardChangeIfNeeded() {
             guard documentState.isFileOutdated else { return }
-            do {
-                _ = try documentState.reloadAutobahnBoardFromDiskIfSafe()
-            } catch {
-                operationError = error.localizedDescription
-            }
+            _ = documentState.reloadAutobahnBoardFromDiskIfSafe()
         }
 
         private func installKeyMonitor() {
